@@ -7,6 +7,7 @@
     ArrayPrototypeFill,
     Error,
     ErrorCaptureStackTrace,
+    FunctionPrototypeCall,
     MapPrototypeDelete,
     MapPrototypeGet,
     MapPrototypeHas,
@@ -141,6 +142,12 @@
     const promise = new Promise((resolve, reject) => {
       promiseRing[idx] = [resolve, reject];
     });
+    // `catch` derives its promise from `promise.constructor[Symbol.species]`, which code can
+    // replace and so take over every op result. An own `undefined` makes it `Promise`.
+    ObjectDefineProperty(promise, "constructor", {
+      __proto__: null,
+      value: undefined,
+    });
     const wrappedPromise = PromisePrototypeCatch(
       promise,
       (res) => {
@@ -149,7 +156,15 @@
         throw res;
       },
     );
-    wrappedPromise[promiseIdSymbol] = promiseId;
+    // An assignment would run a setter that code put on `Promise.prototype` for the id and
+    // hand it the op promise before the runtime awaits it.
+    ObjectDefineProperty(wrappedPromise, promiseIdSymbol, {
+      __proto__: null,
+      value: promiseId,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
     return wrappedPromise;
   }
 
@@ -206,7 +221,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -226,7 +241,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id, a);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -246,7 +261,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id, a, b);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -266,7 +281,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id, a, b, c);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -286,7 +301,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id, a, b, c, d);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -306,7 +321,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id, a, b, c, d, e);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -326,7 +341,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e, f);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id, a, b, c, d, e, f);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -346,7 +361,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e, f, g);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id, a, b, c, d, e, f, g);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -366,7 +381,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e, f, g, h);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id, a, b, c, d, e, f, g, h);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -386,7 +401,7 @@
           const id = nextPromiseId;
           try {
             // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e, f, g, h, i);
+            const maybeResult = FunctionPrototypeCall(originalOp, this, id, a, b, c, d, e, f, g, h, i);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }

@@ -617,7 +617,11 @@ impl ModuleMap {
     }
 
     let name_str = name.v8_string(scope).unwrap();
-    let source_str = source.v8_string(scope).unwrap();
+    // User code chooses the source (`Module.prototype._compile`), so it may be
+    // longer than the longest string V8 accepts.
+    let source_str = source
+      .v8_string(scope)
+      .map_err(|_| ModuleError::Concrete(ModuleConcreteError::SourceTooLong))?;
     let host_defined_options = self
       .loader
       .borrow()
@@ -1281,6 +1285,18 @@ impl ModuleMap {
 
         let mut sender = get_sender(evaluation.into());
         match promise.state() {
+          // `then` reads `Promise.prototype.constructor`, which code can make
+          // a getter. Converting the module's error would clear a termination
+          // that stopped it, and the checkpoint below would then run the
+          // microtasks that code queued. The error of the termination is
+          // built in Rust, and the termination is requested again.
+          _ if tc_scope.is_execution_terminating() => {
+            let undefined = v8::undefined(tc_scope).into();
+            _ =
+              sender.sender.take().unwrap().send(exception_to_err_result(
+                tc_scope, undefined, true, false,
+              ));
+          }
           PromiseState::Fulfilled => {
             if let Some(exception) = tc_scope.exception() {
               _ = sender.sender.take().unwrap().send(exception_to_err_result(
@@ -1554,7 +1570,7 @@ impl ModuleMap {
 
     let exception = v8::Local::new(scope, exception);
     resolver.reject(scope, exception).unwrap();
-    scope.perform_microtask_checkpoint();
+    perform_settled_import_checkpoint(scope);
   }
 
   pub(crate) fn dynamic_import_resolve(
@@ -1587,7 +1603,7 @@ impl ModuleMap {
     let module_namespace = module.get_module_namespace();
     resolver.resolve(scope, module_namespace).unwrap();
     self.dyn_module_evaluate_idle_counter.set(0);
-    scope.perform_microtask_checkpoint();
+    perform_settled_import_checkpoint(scope);
   }
 
   /// Poll for progress in the module loading logic. Note that this takes a waker but
@@ -1940,18 +1956,37 @@ impl ModuleMap {
     let status = module_local.get_status();
     assert_eq!(status, v8::ModuleStatus::Instantiated);
 
-    let value = module_local.evaluate(scope).unwrap();
+    // A lazy module's evaluation runs code that reads globals the caller can
+    // replace, so it can throw any value or be terminated. V8 returns no
+    // promise when it was terminated, and the termination stays pending.
+    let Some(value) = module_local.evaluate(scope) else {
+      return Err(lazy_module_not_evaluated(module_specifier));
+    };
     let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
-    let result = promise.result(scope);
-    if !result.is_undefined() {
-      return Err(
-        CoreErrorKind::Js(exception_to_err(scope, result, false, true))
-          .into_box(),
-      );
+    match promise.state() {
+      PromiseState::Fulfilled => {}
+      PromiseState::Rejected => {
+        // The caller gets the rejection as this load's error, so it is not
+        // also an unhandled rejection.
+        let promise_global = v8::Global::new(scope, promise);
+        self
+          .exception_state
+          .pending_promise_rejections
+          .borrow_mut()
+          .retain(|(key, _)| key != &promise_global);
+        let result = promise.result(scope);
+        return Err(
+          CoreErrorKind::Js(exception_to_err(scope, result, false, true))
+            .into_box(),
+        );
+      }
+      PromiseState::Pending => {
+        return Err(lazy_module_not_evaluated(module_specifier));
+      }
     }
-
-    let status = module_local.get_status();
-    assert_eq!(status, v8::ModuleStatus::Evaluated);
+    if module_local.get_status() != v8::ModuleStatus::Evaluated {
+      return Err(lazy_module_not_evaluated(module_specifier));
+    }
 
     let mod_ns = module_local.get_module_namespace();
 
@@ -1992,6 +2027,12 @@ impl ModuleMap {
       {
         let handle = module_map_data.get_handle(id).unwrap();
         let handle_local = v8::Local::new(scope, handle);
+        // An earlier load of this module can have failed to instantiate or
+        // evaluate it. V8 ends the process when asked for the namespace of
+        // a module that is not instantiated.
+        if handle_local.get_status() != v8::ModuleStatus::Evaluated {
+          return Err(lazy_module_not_evaluated(module_specifier));
+        }
         let module =
           v8::Global::new(scope, handle_local.get_module_namespace());
         return Ok(module);
@@ -2024,6 +2065,25 @@ impl ModuleMap {
         None
       },
     )
+  }
+}
+
+fn lazy_module_not_evaluated(module_specifier: &str) -> CoreError {
+  JsErrorBox::generic(format!(
+    "Module \"{module_specifier}\" cannot be lazy-loaded: its evaluation did not complete"
+  ))
+  .into()
+}
+
+/// Runs the microtasks a settled dynamic import queued: the code that awaited
+/// it, and the handler that locates a failed one. They run with no JS below,
+/// and V8 drops a termination it serves in them when the checkpoint returns.
+/// A termination the embedder requested is requested again, for the event
+/// loop tick that follows.
+fn perform_settled_import_checkpoint(scope: &mut v8::PinScope) {
+  scope.perform_microtask_checkpoint();
+  if crate::EmbedderTermination::is_requested_on(scope) {
+    scope.terminate_execution();
   }
 }
 

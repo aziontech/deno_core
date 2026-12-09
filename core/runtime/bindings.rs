@@ -12,6 +12,7 @@ use super::jsruntime::CONTEXT_SETUP_SOURCES;
 use super::v8_static_strings::*;
 use crate::_ops::OpMethodDecl;
 use crate::AccessorType;
+use crate::EmbedderTermination;
 use crate::FastStaticString;
 use crate::FastString;
 use crate::JsRuntime;
@@ -663,15 +664,44 @@ pub extern "C" fn wasm_async_resolve_promise_callback(
 ) {
   // SAFETY: `CallbackScope` can be safely constructed from `Local<Context>`
   v8::callback_scope!(unsafe scope, context);
-  if success == v8::WasmAsyncSuccess::Success {
-    resolver.resolve(scope, compilation_result).unwrap();
+  // Resolving reads `then` of the module or instance, which code can define,
+  // so it fails when a termination stops that code. V8 runs this callback
+  // with no JS below it and drops the termination when it returns, so a
+  // termination the embedder requested is requested again.
+  let settled = if success == v8::WasmAsyncSuccess::Success {
+    resolver.resolve(scope, compilation_result)
   } else {
-    resolver.reject(scope, compilation_result).unwrap();
+    resolver.reject(scope, compilation_result)
+  };
+  if settled.is_none() && EmbedderTermination::is_requested_on(scope) {
+    scope.terminate_execution();
   }
 }
 
-#[allow(clippy::unnecessary_wraps)]
 pub fn host_import_module_dynamically_callback<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  host_defined_options: v8::Local<'s, v8::Data>,
+  resource_name: v8::Local<'s, v8::Value>,
+  specifier: v8::Local<'s, v8::String>,
+  import_attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+  let promise = import_module_dynamically(
+    scope,
+    host_defined_options,
+    resource_name,
+    specifier,
+    import_attributes,
+  );
+  // V8 runs the promise hooks of the import's promise from C++, and drops a
+  // termination it serves in one. A termination the embedder requested is
+  // requested again, to be served after this callback returns.
+  if EmbedderTermination::is_requested_on(scope) {
+    scope.terminate_execution();
+  }
+  promise
+}
+
+fn import_module_dynamically<'s, 'i>(
   scope: &mut v8::PinScope<'s, 'i>,
   _host_defined_options: v8::Local<'s, v8::Data>,
   resource_name: v8::Local<'s, v8::Value>,
@@ -750,6 +780,11 @@ pub fn host_import_module_dynamically_callback<'s, 'i>(
     v8::FunctionBuilder::<v8::Function>::build(builder, tc_scope).unwrap();
 
   let Some(promise_new) = promise.catch(tc_scope, map_err) else {
+    // V8 serves a pending termination in `catch`. It keeps the termination
+    // only when this callback returns no promise.
+    if tc_scope.has_terminated() {
+      return None;
+    }
     if tc_scope.has_caught() {
       let e = tc_scope.exception().unwrap();
       resolver.reject(tc_scope, e);
@@ -931,23 +966,50 @@ fn catch_dynamic_import_promise_error<'s, 'i>(
   _rv: v8::ReturnValue,
 ) {
   let arg = args.get(0);
-  if is_instance_of_error(scope, arg) {
-    let e: crate::error::NativeJsError = serde_v8::from_v8(scope, arg).unwrap();
+  // The reads of the error and the `code` it is given run code of the
+  // caller. When a termination stops that code, the handler returns at once
+  // and throws nothing: the next V8 call would clear the termination, and the
+  // catch block of the caller would run. The termination ends the microtask
+  // checkpoint, which requests it again.
+  if is_instance_of_error(scope, arg)
+    && let Ok(error) = arg.try_cast::<v8::Object>()
+  {
+    let e = crate::error::NativeJsError::read(scope, error);
+    if scope.is_execution_terminating() {
+      return;
+    }
     let name = e.name.unwrap_or_else(|| {
       deno_error::builtin_classes::GENERIC_ERROR.to_string()
     });
-    if !has_call_site(scope, arg) {
+    let has_call_site = has_call_site(scope, arg);
+    if scope.is_execution_terminating() {
+      return;
+    }
+    if !has_call_site {
       let msg = v8::Exception::create_message(scope, arg);
-      let arg: v8::Local<v8::Object> = arg.try_into().unwrap();
       let message_key = MESSAGE.v8_string(scope).unwrap();
-      let message = arg.get(scope, message_key.into()).unwrap();
-      let mut message: v8::Local<v8::String> = message.try_into().unwrap();
+      let message = error.get(scope, message_key.into());
+      if scope.is_execution_terminating() {
+        return;
+      }
+      // User code can replace the message, so one that is not text leaves
+      // the error as it is.
+      let Some(mut message) =
+        message.and_then(|message| message.try_cast::<v8::String>().ok())
+      else {
+        scope.throw_exception(arg);
+        return;
+      };
       if let Some(stack_frame) = JsStackFrame::from_v8_message(scope, msg)
         && let Some(location) = stack_frame.maybe_format_location()
       {
-        let str =
-          format!("{} at {location}", message.to_rust_string_lossy(scope));
-        message = v8::String::new(scope, &str).unwrap();
+        let str = format!(
+          "{} at {location}",
+          crate::error::capped_string(scope, message)
+        );
+        if let Some(located) = v8::String::new(scope, &str) {
+          message = located;
+        }
       }
       let exception = match name.as_str() {
         deno_error::builtin_classes::RANGE_ERROR => {
@@ -968,6 +1030,9 @@ fn catch_dynamic_import_promise_error<'s, 'i>(
       let code_value = ERR_MODULE_NOT_FOUND.v8_string(scope).unwrap();
       let exception_obj = exception.to_object(scope).unwrap();
       exception_obj.set(scope, code_key.into(), code_value.into());
+      if scope.is_execution_terminating() {
+        return;
+      }
       scope.throw_exception(exception);
       return;
     }

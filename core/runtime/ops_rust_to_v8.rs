@@ -28,7 +28,6 @@ use bytes::BytesMut;
 use libc::c_void;
 use std::borrow::Cow;
 use std::marker::PhantomData;
-use std::rc::Rc;
 
 use crate::cppgc::PrototypeChain;
 
@@ -359,54 +358,86 @@ to_v8!(RustToV8Marker<ArrayBufferMarker, serde_v8::JsBuffer>: |value, scope| {
 to_v8_fallible!(serde_v8::JsBuffer: |value, scope| {
   value.into_parts().to_v8_fallible(scope)
 });
-to_v8!(RustToV8Marker<ArrayBufferMarker, BytesMut>: |value, scope| {
-  let value = value.0;
-  let ptr = value.as_ptr();
-  let len = value.len() as _;
-  let rc = Rc::into_raw(Rc::new(value)) as *const c_void;
-
-  extern "C" fn drop_rc(_ptr: *mut c_void, _len: usize, data: *mut c_void) {
-    // SAFETY: We know that data is a raw Rc from above
-    unsafe { drop(Rc::<BytesMut>::from_raw(data as _)) }
-  }
-
-  // SAFETY: We are using the BytesMut backing store here
-  let backing_store_shared = unsafe {
-    v8::ArrayBuffer::new_backing_store_from_ptr(
-      ptr as _, len, drop_rc, rc as _,
-    )
-  }
-  .make_shared();
-  v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared)
-});
+// Rust buffers have no `#[arraybuffer]` return: it cannot fail, and the
+// embedder's limit may refuse them.
 to_v8_fallible!(BytesMut: |buf, scope| {
-  let len = buf.len();
-  let ab = unsafe { v8::Local::cast_unchecked(RustToV8Marker::<ArrayBufferMarker, _>::from(buf).to_v8(scope)) };
+  let mut buf = buf;
+  let (data, len, held) = (buf.as_mut_ptr(), buf.len(), buf.capacity());
+  // SAFETY: `data` points to the `len` bytes of `buf`, which stay in place on
+  // the heap while the store owns `buf`.
+  let ab = unsafe { array_buffer_from_owner(scope, buf, data as _, len, held)? };
   v8::Uint8Array::new(scope, ab, 0, len).ok_or_else(|| serde_v8::Error::Message("failed to allocate array".into()))
 });
 
+// The bytes already count against the embedder's limit, so the conversion
+// needs no new reservation and cannot be refused.
+impl<'a> crate::ToV8<'a> for serde_v8::CountedBuf {
+  type Error = std::convert::Infallible;
+
+  fn to_v8<'i>(
+    self,
+    scope: &mut v8::PinScope<'a, 'i>,
+  ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+    let len = self.len();
+    let ab = if len == 0 {
+      v8::ArrayBuffer::new(scope, 0)
+    } else {
+      v8::ArrayBuffer::with_backing_store(
+        scope,
+        &self.into_backing_store().make_shared(),
+      )
+    };
+    Ok(
+      v8::Uint8Array::new(scope, ab, 0, len)
+        .expect("a Uint8Array over a whole ArrayBuffer")
+        .into(),
+    )
+  }
+}
+
+/// An `ArrayBuffer` over `len` bytes at `data`, which Rust already holds in
+/// `owner` and hands to JS without a copy. The `held` bytes of `owner` count
+/// against the embedder's limit, as an `ArrayBuffer` the code makes does, until
+/// V8 frees the buffer. Fails, dropping `owner`, when the allocator refuses
+/// them.
+///
+/// # Safety
+///
+/// `data` points to `len` initialized bytes that `owner` owns, which stay
+/// valid and in place until `owner` is dropped and which nothing else reads or
+/// writes meanwhile.
+unsafe fn array_buffer_from_owner<'a, O: Send + 'static>(
+  scope: &mut v8::PinScope<'a, '_>,
+  owner: O,
+  data: *mut c_void,
+  len: usize,
+  held: usize,
+) -> serde_v8::Result<v8::Local<'a, v8::ArrayBuffer>> {
+  if len == 0 {
+    return Ok(v8::ArrayBuffer::new(scope, 0));
+  }
+  let reservation = serde_v8::reserve_for_js(scope, held)?;
+  // SAFETY: the caller guarantees `data` and `len`.
+  let backing_store = unsafe {
+    serde_v8::backing_store_from_owner(owner, data, len, reservation)
+  };
+  Ok(v8::ArrayBuffer::with_backing_store(
+    scope,
+    &backing_store.make_shared(),
+  ))
+}
+
+// The integer types of `typedarray!` have no padding, so every byte of a
+// slice of them is initialized.
 macro_rules! typedarray {
   ($rty:ty, $v8ty:ident) => {
-    to_v8!(RustToV8Marker<ArrayBufferMarker, Box<[$rty]>>: |buf, scope| {
-      let buf = buf.0;
-      if buf.is_empty() {
-        v8::ArrayBuffer::new(scope, 0)
-      } else {
-        let backing_store =
-          v8::ArrayBuffer::new_backing_store_from_bytes(buf);
-        let backing_store_shared = backing_store.make_shared();
-        v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared)
-      }
-    });
     to_v8_fallible!(Box<[$rty]>: |buf, scope| {
-      let len = buf.len();
-      let ab = unsafe {
-        v8::Local::cast_unchecked(RustToV8Marker::<ArrayBufferMarker, _>::from(buf).to_v8(scope))
-      };
-      v8::$v8ty::new(scope, ab, 0, len).ok_or_else(|| serde_v8::Error::Message("failed to allocate array".into()))
-    });
-    to_v8!(RustToV8Marker<ArrayBufferMarker, Vec<$rty>>: |value, scope| {
-      RustToV8Marker::<ArrayBufferMarker, _>::from(value.0.into_boxed_slice()).to_v8(scope)
+      let mut buf = buf;
+      let (count, data, len) = (buf.len(), buf.as_mut_ptr(), std::mem::size_of_val(&buf[..]));
+      // SAFETY: `data` points to the `len` bytes of `buf`, which stay in place
+      // on the heap while the store owns `buf`.
+      let ab = unsafe { array_buffer_from_owner(scope, buf, data as _, len, len)? };
+      v8::$v8ty::new(scope, ab, 0, count).ok_or_else(|| serde_v8::Error::Message("failed to allocate array".into()))
     });
     to_v8_fallible!(Vec<$rty>: |value, scope| value.into_boxed_slice().to_v8_fallible(scope));
   }

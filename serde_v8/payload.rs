@@ -15,6 +15,8 @@ pub enum ValueType {
   ArrayBuffer,
   ArrayBufferView,
   Object,
+  /// A symbol: serde has no type for it.
+  Unsupported,
 }
 
 impl ValueType {
@@ -38,6 +40,6 @@ impl ValueType {
     } else if v.is_null_or_undefined() {
       return Self::Null;
     }
-    panic!("serde_v8: unknown ValueType for v8::Value")
+    Self::Unsupported
   }
 }

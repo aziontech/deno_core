@@ -72,14 +72,14 @@ impl<'s, 'i> OpMappingContextLifetime<'s, 'i> for V8OpMappingContext {
     scope: &mut v8::PinScope<'s, 'i>,
     err: JsErrorBox,
   ) -> Self::Result {
-    crate::error::to_v8_error(scope, &err)
+    crate::error::to_v8_error_keeping_termination(scope, &err)
   }
 
   fn map_mapping_error(
     scope: &mut v8::PinScope<'s, 'i>,
     err: Self::MappingError,
   ) -> v8::Local<'s, v8::Value> {
-    crate::error::to_v8_error(scope, &err)
+    crate::error::to_v8_error_keeping_termination(scope, &err)
   }
 }
 

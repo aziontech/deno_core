@@ -15,7 +15,6 @@ use deno_error::JsErrorClass;
 use deno_error::PropertyValue;
 use deno_error::builtin_classes::*;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::fmt::Debug;
@@ -223,10 +222,17 @@ impl From<v8::DataError> for CoreError {
   }
 }
 
+/// Throws `error` as a `TypeError`. When the isolate is terminating, for
+/// example after code the caller ran to convert an argument, it throws
+/// nothing: a thrown error would replace the termination with one the calling
+/// code can catch.
 pub fn throw_js_error_class(
   scope: &mut v8::PinScope,
   error: &dyn JsErrorClass,
 ) {
+  if scope.is_execution_terminating() {
+    return;
+  }
   let exception = js_class_and_message_to_exception(
     scope,
     &error.get_class(),
@@ -240,7 +246,9 @@ fn js_class_and_message_to_exception<'s, 'i>(
   _class: &str,
   message: &str,
 ) -> v8::Local<'s, v8::Value> {
-  let message = v8::String::new(scope, message).unwrap();
+  let Some(message) = v8::String::new(scope, message) else {
+    return invalid_string_length(scope);
+  };
   /*
   commented out since this was previously only handling type errors, but this
   change is breaking CLI, so visiting on a later date
@@ -255,10 +263,58 @@ fn js_class_and_message_to_exception<'s, 'i>(
   v8::Exception::type_error(scope, message)
 }
 
+/// The JS error of `error`. Its value is `undefined` when a termination stopped
+/// the error builder.
 pub fn to_v8_error<'s, 'i>(
   scope: &mut v8::PinScope<'s, 'i>,
   error: &dyn JsErrorClass,
 ) -> v8::Local<'s, v8::Value> {
+  build_v8_error(scope, error, false)
+    .unwrap_or_else(|| v8::undefined(scope).into())
+}
+
+/// The JS error of a deferred op result, which the event loop maps with no JS
+/// below it. When a termination stopped the error builder, its value is
+/// `undefined` and the termination stays the pending exception, so the event
+/// loop can end its tick with it before any more JS runs.
+pub(crate) fn to_v8_error_keeping_termination<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  error: &dyn JsErrorClass,
+) -> v8::Local<'s, v8::Value> {
+  build_v8_error(scope, error, true)
+    .unwrap_or_else(|| v8::undefined(scope).into())
+}
+
+/// Throws the JS error of an op that failed or whose result could not become a
+/// JS value. When a termination stopped the error builder, the op ends with
+/// that termination instead. A thrown value would replace it with an error the
+/// calling code can catch, and that code would run on until the next interrupt
+/// check.
+pub fn throw_v8_error<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  error: &dyn JsErrorClass,
+) {
+  if let Some(exception) = build_v8_error(scope, error, true) {
+    scope.throw_exception(exception);
+  }
+}
+
+/// Builds the JS error of `error` with the realm's builder, or returns `None`
+/// when a termination stopped the builder. The termination is then requested
+/// again for the next interrupt check. With `keep_termination` it also stays
+/// the pending exception: V8 keeps a termination a TryCatch caught only while
+/// it counts JS frames below, and it counts none in a microtask.
+fn build_v8_error<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  error: &dyn JsErrorClass,
+  keep_termination: bool,
+) -> Option<v8::Local<'s, v8::Value>> {
+  // An op whose argument conversion ran code that a termination stopped
+  // fails here with that termination pending. Calling the builder would clear
+  // it: V8 drops the pending exception when an API call enters JS.
+  if scope.is_execution_terminating() {
+    return None;
+  }
   v8::tc_scope!(let tc_scope, scope);
 
   let cb = JsRealm::exception_state_from_scope(tc_scope)
@@ -268,24 +324,31 @@ pub fn to_v8_error<'s, 'i>(
     .expect("Custom error builder must be set");
   let cb = cb.open(tc_scope);
   let this = v8::undefined(tc_scope).into();
-  let class = v8::String::new(tc_scope, &error.get_class()).unwrap();
-  let message = v8::String::new(tc_scope, &error.get_message()).unwrap();
+  let (Some(class), Some(message)) = (
+    v8::String::new(tc_scope, &error.get_class()),
+    v8::String::new(tc_scope, &error.get_message()),
+  ) else {
+    return Some(invalid_string_length(tc_scope));
+  };
   let mut args = vec![class.into(), message.into()];
 
   let additional_properties = error
     .get_additional_properties()
     .map(|(key, value)| {
-      let key = v8::String::new(tc_scope, &key).unwrap().into();
+      let key = v8::String::new(tc_scope, &key)?.into();
       let value = match value {
         PropertyValue::String(value) => {
-          v8::String::new(tc_scope, &value).unwrap().into()
+          v8::String::new(tc_scope, &value)?.into()
         }
         PropertyValue::Number(value) => v8::Number::new(tc_scope, value).into(),
       };
 
-      v8::Array::new_with_elements(tc_scope, &[key, value]).into()
+      Some(v8::Array::new_with_elements(tc_scope, &[key, value]).into())
     })
-    .collect::<Vec<_>>();
+    .collect::<Option<Vec<_>>>();
+  let Some(additional_properties) = additional_properties else {
+    return Some(invalid_string_length(tc_scope));
+  };
 
   if !additional_properties.is_empty() {
     args.push(
@@ -296,18 +359,33 @@ pub fn to_v8_error<'s, 'i>(
   let maybe_exception = cb.call(tc_scope, this, &args);
 
   match maybe_exception {
-    Some(exception) => exception,
-    None => {
-      let mut msg =
-        "Custom error class must have a builder registered".to_string();
-      if tc_scope.has_caught() {
-        let e = tc_scope.exception().unwrap();
-        let js_error = JsError::from_v8_exception(tc_scope, e);
-        msg = format!("{}: {}", msg, js_error.exception_message);
+    Some(exception) => Some(exception),
+    None
+      if tc_scope.has_terminated() || tc_scope.is_execution_terminating() =>
+    {
+      tc_scope.terminate_execution();
+      if keep_termination {
+        tc_scope.rethrow();
       }
-      panic!("{}", msg);
+      None
     }
+    // The builder runs code the caller can change, which can throw, and it
+    // throws a RangeError when the op failed near V8's stack limit.
+    None => Some(
+      tc_scope
+        .exception()
+        .unwrap_or_else(|| v8::Exception::error(tc_scope, message)),
+    ),
   }
+}
+
+/// The error V8 throws for a string longer than the longest it accepts, for a
+/// Rust text that does not fit in a V8 string.
+fn invalid_string_length<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+) -> v8::Local<'s, v8::Value> {
+  let message = INVALID_STRING_LENGTH.v8_string(scope).unwrap();
+  v8::Exception::range_error(scope, message)
 }
 
 /// Effectively throw an uncatchable error. This will terminate runtime
@@ -554,12 +632,31 @@ impl JsStackFrame {
       }};
       ($key: ident) => { call!($key : _) };
     }
+    // Names come from user code, so they are copied through `capped_text`.
+    macro_rules! text {
+      ($key: ident) => {{
+        let res = call_method(scope, callsite, $key, &[])?;
+        match capped_text(scope, res) {
+          Ok(res) => res,
+          Err(NotText) => {
+            let message = format!(
+              "Failed to deserialize return value from callsite property '{}' to correct type: not a string.",
+              $key
+            );
+            let message = v8::String::new(scope, &message).unwrap();
+            let exception = v8::Exception::type_error(scope, message);
+            scope.throw_exception(exception);
+            return None;
+          }
+        }
+      }};
+    }
 
     let state = JsRuntime::state_from(scope);
     let mut source_mapper = state.source_mapper.borrow_mut();
     // apply source map
     let (file_name, line_number, column_number) = match (
-      call!(GET_FILE_NAME : Option<String>),
+      text!(GET_FILE_NAME),
       call!(GET_LINE_NUMBER),
       call!(GET_COLUMN_NUMBER),
     ) {
@@ -572,7 +669,7 @@ impl JsStackFrame {
     };
 
     // apply source map to the eval origin, if the error originates from `eval`ed code
-    let eval_origin = call!(GET_EVAL_ORIGIN: Option<String>).and_then(|o| {
+    let eval_origin = text!(GET_EVAL_ORIGIN).and_then(|o| {
       let Some((before, (file, line, col), after)) = parse_eval_origin(&o)
       else {
         return Some(o);
@@ -587,9 +684,9 @@ impl JsStackFrame {
       line_number,
       column_number,
       eval_origin,
-      type_name: call!(GET_TYPE_NAME),
-      function_name: call!(GET_FUNCTION_NAME),
-      method_name: call!(GET_METHOD_NAME),
+      type_name: text!(GET_TYPE_NAME),
+      function_name: text!(GET_FUNCTION_NAME),
+      method_name: text!(GET_METHOD_NAME),
       is_top_level: call!(IS_TOPLEVEL),
       is_eval: call!(IS_EVAL),
       is_native: call!(IS_NATIVE),
@@ -609,7 +706,7 @@ impl JsStackFrame {
   ) -> Option<Self> {
     let f = message.get_script_resource_name(scope)?;
     let f: v8::Local<v8::String> = f.try_into().ok()?;
-    let f = f.to_rust_string_lossy(scope);
+    let f = capped_string(scope, f);
     let l = message.get_line_number(scope)? as i64;
     // V8's column numbers are 0-based, we want 1-based.
     let c = message.get_start_column() as i64 + 1;
@@ -642,6 +739,86 @@ fn get_property<'s, 'i>(
 ) -> Option<v8::Local<'s, v8::Value>> {
   let key = key.v8_string(scope).unwrap();
   object.get(scope, key.into())
+}
+
+/// The most bytes of UTF-8 the error formatter copies out of V8 for one
+/// string: a message, a name, a stack, or a frame's function, method, type or
+/// file name or eval origin. User code chooses them, up to V8's longest
+/// string, and each copy is native memory outside the isolate's limits.
+pub const MAX_ERROR_TEXT_BYTES: usize = 128_000;
+
+/// The most stack frames read into a [`JsError`]. V8 captures 10 unless user
+/// code raises `Error.stackTraceLimit`.
+pub(crate) const MAX_ERROR_FRAMES: u32 = 10;
+
+/// Copies `text` out of V8. Text longer than [`MAX_ERROR_TEXT_BYTES`] is not
+/// copied whole: its first [`MAX_ERROR_TEXT_BYTES`] bytes at most, cut on a
+/// character boundary, are followed by `[truncated:<size>bytes]`, the size
+/// being the UTF-8 length of the whole text.
+pub fn capped_string(
+  scope: &v8::Isolate,
+  text: v8::Local<v8::String>,
+) -> String {
+  let size = text.utf8_length(scope);
+  if size <= MAX_ERROR_TEXT_BYTES {
+    return text.to_rust_string_lossy(scope);
+  }
+  let mut kept = vec![0; MAX_ERROR_TEXT_BYTES];
+  // V8 writes whole characters only.
+  let written = text.write_utf8_v2(
+    scope,
+    &mut kept,
+    v8::WriteFlags::kReplaceInvalidUtf8,
+    None,
+  );
+  kept.truncate(written);
+  let mut capped = String::from_utf8(kept).unwrap_or_else(|error| {
+    String::from_utf8_lossy(error.as_bytes()).into_owned()
+  });
+  capped.push_str(&format!("[truncated:{size}bytes]"));
+  capped
+}
+
+/// `value` converted to a string, as `to_rust_string_lossy` does, then copied
+/// by [`capped_string`].
+fn capped_display<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  value: v8::Local<'s, v8::Value>,
+) -> String {
+  value
+    .to_string(scope)
+    .map(|text| capped_string(scope, text))
+    .unwrap_or_default()
+}
+
+/// A value that serde_v8 would not read as an `Option<String>`, or whose
+/// reading threw.
+struct NotText;
+
+/// Reads `value` as serde_v8 reads an `Option<String>`, through
+/// [`capped_string`]: undefined and null are `None`, and a string or a
+/// `String` object is its text.
+fn capped_text<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  value: v8::Local<'s, v8::Value>,
+) -> Result<Option<String>, NotText> {
+  if value.is_null_or_undefined() {
+    return Ok(None);
+  }
+  if !value.is_string() && !value.is_string_object() {
+    return Err(NotText);
+  }
+  let text = value.to_string(scope).ok_or(NotText)?;
+  Ok(Some(capped_string(scope, text)))
+}
+
+fn capped_text_property<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  object: v8::Local<'s, v8::Object>,
+  key: FastStaticString,
+) -> Result<Option<String>, NotText> {
+  let value = get_property(scope, object, key).ok_or(NotText)?;
+  capped_text(scope, value)
 }
 
 fn call_method<'s, 'i, T>(
@@ -684,12 +861,33 @@ where
   Some(result)
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, Default)]
 pub(crate) struct NativeJsError {
   pub name: Option<String>,
   pub message: Option<String>,
   // Warning! .stack is special so handled by itself
   // stack: Option<String>,
+}
+
+impl NativeJsError {
+  /// Reads `name`, then `message`, through [`capped_string`]. As with serde_v8
+  /// before, a read that throws or a value that is not text leaves both unset.
+  pub(crate) fn read<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    error: v8::Local<'s, v8::Object>,
+  ) -> Self {
+    let read = |scope: &mut v8::PinScope<'s, 'i>| -> Result<Self, NotText> {
+      Ok(Self {
+        name: capped_text_property(scope, error, v8_static_strings::NAME)?,
+        message: capped_text_property(
+          scope,
+          error,
+          v8_static_strings::MESSAGE,
+        )?,
+      })
+    };
+    read(scope).unwrap_or_default()
+  }
 }
 
 impl JsError {
@@ -716,15 +914,28 @@ impl JsError {
       && a.aggregated == b.aggregated
   }
 
+  /// The error of a termination: `Error: execution terminated`.
+  fn execution_terminated() -> Self {
+    const MESSAGE: &str = "execution terminated";
+    Self {
+      name: Some(GENERIC_ERROR.to_string()),
+      message: Some(MESSAGE.to_string()),
+      stack: None,
+      cause: None,
+      exception_message: format!("Uncaught {GENERIC_ERROR}: {MESSAGE}"),
+      frames: Vec::new(),
+      source_line: None,
+      source_line_frame_index: None,
+      aggregated: None,
+      additional_properties: Vec::new(),
+    }
+  }
+
   pub fn from_v8_exception<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     exception: v8::Local<'s, v8::Value>,
   ) -> Box<Self> {
-    Box::new(Self::inner_from_v8_exception(
-      scope,
-      exception,
-      Default::default(),
-    ))
+    Box::new(Self::inner_from_v8_exception(scope, exception))
   }
 
   pub fn from_v8_message<'s, 'i>(
@@ -735,7 +946,7 @@ impl JsError {
     // handles below.
     v8::scope!(let scope, scope);
 
-    let exception_message = msg.get(scope).to_rust_string_lossy(scope);
+    let exception_message = capped_string(scope, msg.get(scope));
 
     // Convert them into Vec<JsStackFrame>
     let mut frames: Vec<JsStackFrame> = vec![];
@@ -777,7 +988,6 @@ impl JsError {
   fn inner_from_v8_exception<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     exception: v8::Local<'s, v8::Value>,
-    mut seen: HashSet<v8::Local<'s, v8::Object>>,
   ) -> Self {
     // Create a new HandleScope because we're creating a lot of new local
     // handles below.
@@ -797,17 +1007,14 @@ impl JsError {
       if let Some(formatted) = formatted
         && formatted.is_string()
       {
-        exception_message = Some(formatted.to_rust_string_lossy(scope));
+        exception_message = Some(capped_display(scope, formatted));
       }
     }
 
     if is_instance_of_error(scope, exception) {
-      let v8_exception = exception;
       // The exception is a JS Error object.
       let exception: v8::Local<v8::Object> = exception.try_into().unwrap();
-      let cause = get_property(scope, exception, v8_static_strings::CAUSE);
-      let e: NativeJsError =
-        serde_v8::from_v8(scope, exception.into()).unwrap_or_default();
+      let e = NativeJsError::read(scope, exception);
       // Get the message by formatting error.name and error.message.
       let name = e.name.clone().unwrap_or_else(|| GENERIC_ERROR.to_string());
       let message_prop = e.message.clone().unwrap_or_default();
@@ -822,23 +1029,12 @@ impl JsError {
           "Uncaught".to_string()
         }
       });
-      let cause = cause.and_then(|cause| {
-        if cause.is_undefined() || seen.contains(&exception) {
-          None
-        } else {
-          seen.insert(exception);
-          Some(Box::new(JsError::inner_from_v8_exception(
-            scope, cause, seen,
-          )))
-        }
-      });
-
       // Access error.stack to ensure that prepareStackTrace() has been called.
       // This should populate error.#callSiteEvals.
       let stack = get_property(scope, exception, v8_static_strings::STACK);
       let stack: Option<v8::Local<v8::String>> =
         stack.and_then(|s| s.try_into().ok());
-      let stack = stack.map(|s| s.to_rust_string_lossy(scope));
+      let stack = stack.map(|s| capped_string(scope, s));
 
       // Read an array of structured frames from error.#callSiteEvals.
       let frames_v8 = {
@@ -852,20 +1048,19 @@ impl JsError {
       // Convert them into Vec<JsStackFrame>
       let mut frames: Vec<JsStackFrame> = match frames_v8 {
         Some(frames_v8) => {
-          let mut buf = Vec::with_capacity(frames_v8.length() as usize);
-          for i in 0..frames_v8.length() {
+          let count = frames_v8.length().min(MAX_ERROR_FRAMES);
+          let mut buf = Vec::with_capacity(count as usize);
+          for i in 0..count {
             let callsite = frames_v8.get_index(scope, i).unwrap().cast();
             v8::tc_scope!(let tc_scope, scope);
 
             let Some(stack_frame) =
               JsStackFrame::from_callsite_object(tc_scope, callsite)
             else {
-              let message = tc_scope
-                .exception()
-                .expect(
-                  "JsStackFrame::from_callsite_object raised an exception",
-                )
-                .to_rust_string_lossy(tc_scope);
+              let exception = tc_scope.exception().expect(
+                "JsStackFrame::from_callsite_object raised an exception",
+              );
+              let message = capped_display(tc_scope, exception);
               #[allow(clippy::print_stderr)]
               {
                 eprintln!(
@@ -907,68 +1102,26 @@ impl JsError {
         }
       }
 
-      let mut aggregated: Option<Vec<JsError>> = None;
-      if is_aggregate_error(scope, v8_exception) {
-        // Read an array of stored errors, this is only defined for `AggregateError`
-        let aggregated_errors =
-          get_property(scope, exception, v8_static_strings::ERRORS);
-        let aggregated_errors: Option<v8::Local<v8::Array>> =
-          aggregated_errors.and_then(|a| a.try_into().ok());
-
-        if let Some(errors) = aggregated_errors
-          && errors.length() > 0
-        {
-          let mut agg = vec![];
-          for i in 0..errors.length() {
-            let error = errors.get_index(scope, i).unwrap();
-            let js_error = Self::from_v8_exception(scope, error);
-            agg.push(*js_error);
-          }
-          aggregated = Some(agg);
-        }
-      };
-
-      let additional_properties_string =
-        v8::String::new(scope, "errorAdditionalPropertyKeys").unwrap();
-      let additional_properties_key =
-        v8::Symbol::for_key(scope, additional_properties_string);
-      let additional_properties =
-        exception.get(scope, additional_properties_key.into());
-
-      let additional_properties = if let Some(arr) =
-        additional_properties.and_then(|keys| keys.try_cast::<v8::Array>().ok())
-      {
-        let mut out = Vec::with_capacity(arr.length() as usize);
-
-        for i in 0..arr.length() {
-          let key = arr.get_index(scope, i).unwrap();
-          let key_name = key.to_rust_string_lossy(scope);
-
-          let val = exception.get(scope, key).unwrap();
-          let val_str = val.to_rust_string_lossy(scope);
-          out.push((key_name, val_str));
-        }
-
-        out
-      } else {
-        vec![]
-      };
-
+      // The `cause`, the `errors` of an `AggregateError` and the properties
+      // listed under `Symbol.for("errorAdditionalPropertyKeys")` are values
+      // user code chooses, in any number and of any length. Converting one
+      // copies all of its text out of the isolate, past its memory limits, so
+      // only the reported error is converted.
       Self {
         name: e.name,
         message: e.message,
         exception_message,
-        cause,
+        cause: None,
         source_line,
         source_line_frame_index,
         frames,
         stack,
-        aggregated,
-        additional_properties,
+        aggregated: None,
+        additional_properties: vec![],
       }
     } else {
       let exception_message = exception_message
-        .unwrap_or_else(|| msg.get(scope).to_rust_string_lossy(scope));
+        .unwrap_or_else(|| capped_string(scope, msg.get(scope)));
       // The exception is not a JS Error object.
       // Get the message given by V8::Exception::create_message(), and provide
       // empty frames.
@@ -1041,45 +1194,11 @@ pub(crate) fn is_instance_of_error<'s, 'i>(
   false
 }
 
-/// Implements `value instanceof primordials.AggregateError` in JS,
-/// by walking the prototype chain, and comparing each links constructor `name` property.
-///
-/// NOTE: There is currently no way to detect `AggregateError` via `rusty_v8`,
-/// as v8 itself doesn't expose `v8__Exception__AggregateError`,
-/// and we cannot create bindings for it. This forces us to rely on `name` inference.
-pub(crate) fn is_aggregate_error<'s, 'i>(
-  scope: &mut v8::PinScope<'s, 'i>,
-  value: v8::Local<'s, v8::Value>,
-) -> bool {
-  let mut maybe_prototype = Some(value);
-  while let Some(prototype) = maybe_prototype {
-    if !prototype.is_object() {
-      return false;
-    }
-
-    let prototype = prototype.to_object(scope).unwrap();
-    let prototype_name =
-      match get_property(scope, prototype, v8_static_strings::CONSTRUCTOR) {
-        Some(constructor) => {
-          let ctor = constructor.to_object(scope).unwrap();
-          get_property(scope, ctor, v8_static_strings::NAME)
-            .map(|v| v.to_rust_string_lossy(scope))
-        }
-        None => return false,
-      };
-
-    if prototype_name == Some(String::from("AggregateError")) {
-      return true;
-    }
-
-    maybe_prototype = prototype.get_prototype(scope);
-  }
-
-  false
-}
-
 /// Check if the error has a proper stack trace. The stack trace checked is the
 /// one passed to `prepareStackTrace()`, not `msg.get_stack_trace()`.
+///
+/// Reading the stack runs code of the caller. When a termination stops it,
+/// this returns `false` with the termination pending, for the caller to check.
 pub(crate) fn has_call_site<'s, 'i>(
   scope: &mut v8::PinScope<'s, 'i>,
   exception: v8::Local<'s, v8::Value>,
@@ -1091,6 +1210,9 @@ pub(crate) fn has_call_site<'s, 'i>(
   // Access error.stack to ensure that prepareStackTrace() has been called.
   // This should populate error.#callSiteEvals.
   get_property(scope, exception, v8_static_strings::STACK);
+  if scope.is_execution_terminating() {
+    return false;
+  }
   let frames_v8 = {
     let key = call_site_evals_key(scope);
     exception.get_private(scope, key)
@@ -1203,12 +1325,15 @@ pub(crate) fn exception_to_err<'s, 'i>(
   // we discovered that canceling termination here will cause the queued
   // microtasks to run which breaks some tests.
   scope.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
-  // If TerminateExecution was called, cancel isolate termination so that the
-  // exception can be created. Note that `scope.is_execution_terminating()` may
-  // have returned false if TerminateExecution was indeed called but there was
-  // no JS to execute after the call.
-  scope.cancel_terminate_execution();
-  let exception = match state.get_dispatched_exception_as_local(scope) {
+  // Cancel a termination that V8 already served, so that the exception can be
+  // created, and the one `dispatch_exception` requested to report an uncaught
+  // error, which V8 may not have served if no JS ran after the call. A request
+  // from the embedder that V8 has not served yet stays pending: cancelling it
+  // here let code that fails in a loop outlive the request.
+  if was_terminating_execution || state.has_dispatched_exception() {
+    scope.cancel_terminate_execution();
+  }
+  let mut js_error = match state.get_dispatched_exception_as_local(scope) {
     Some(dispatched_exception) => {
       // If termination is the result of a `reportUnhandledException` call, we want
       // to use the exception that was passed to it rather than the exception that
@@ -1218,21 +1343,16 @@ pub(crate) fn exception_to_err<'s, 'i>(
         state.clear_error();
         was_terminating_execution = false;
       }
-      dispatched_exception
+      JsError::from_v8_exception(scope, dispatched_exception)
     }
-    _ => {
-      if was_terminating_execution && exception.is_null_or_undefined() {
-        // If we are terminating and there is no exception, throw `new Error("execution terminated")``.
-        let message = v8::String::new(scope, "execution terminated").unwrap();
-        v8::Exception::error(scope, message)
-      } else {
-        // Otherwise re-use the exception
-        exception
-      }
+    // A termination has no exception of its own. Its error is built here and
+    // not read from a JS error: the termination is cancelled at this point,
+    // and reading one runs the getters code defined on `Error.prototype`.
+    None if was_terminating_execution && exception.is_null_or_undefined() => {
+      Box::new(JsError::execution_terminated())
     }
+    None => JsError::from_v8_exception(scope, exception),
   };
-
-  let mut js_error = JsError::from_v8_exception(scope, exception);
   if in_promise {
     js_error.exception_message = format!(
       "Uncaught (in promise) {}",
@@ -1273,6 +1393,7 @@ v8_static_strings::v8_static_strings! {
   ORIGINAL = "deno_core::original_call_site",
   SOURCE_MAPPED_INFO = "deno_core::source_mapped_call_site_info",
   ERROR_RECEIVER_IS_NOT_VALID_CALLSITE_OBJECT = "The receiver is not a valid callsite object.",
+  INVALID_STRING_LENGTH = "Invalid string length",
 }
 
 #[inline(always)]
@@ -1349,11 +1470,13 @@ macro_rules! make_callsite_fn {
 
 fn maybe_to_path_str(string: &str) -> Option<String> {
   if string.starts_with("file://") {
+    // User code chooses script names (`node:vm`), so the URL may not parse or
+    // may not be a local path. The caller then keeps the name as given.
     Some(
       Url::parse(string)
-        .unwrap()
+        .ok()?
         .to_file_path()
-        .unwrap()
+        .ok()?
         .to_string_lossy()
         .into_owned(),
     )
@@ -1371,6 +1494,9 @@ pub mod callsite_fns {
 
   use super::*;
 
+  // The cached array holds its three values as own elements, so reading them
+  // runs no accessor of `Array.prototype`. A read still fails while an
+  // exception is pending, and the caller then returns nothing.
   enum SourceMappedCallsiteInfo<'a> {
     Ref(v8::Local<'a, v8::Array>),
     Value {
@@ -1384,30 +1510,30 @@ pub mod callsite_fns {
     fn file_name<'i>(
       &self,
       scope: &mut v8::PinScope<'s, 'i>,
-    ) -> v8::Local<'s, v8::Value> {
+    ) -> Option<v8::Local<'s, v8::Value>> {
       match self {
-        Self::Ref(array) => array.get_index(scope, 0).unwrap(),
-        Self::Value { file_name, .. } => *file_name,
+        Self::Ref(array) => array.get_index(scope, 0),
+        Self::Value { file_name, .. } => Some(*file_name),
       }
     }
     #[inline]
     fn line_number<'i>(
       &self,
       scope: &mut v8::PinScope<'s, 'i>,
-    ) -> v8::Local<'s, v8::Value> {
+    ) -> Option<v8::Local<'s, v8::Value>> {
       match self {
-        Self::Ref(array) => array.get_index(scope, 1).unwrap(),
-        Self::Value { line_number, .. } => *line_number,
+        Self::Ref(array) => array.get_index(scope, 1),
+        Self::Value { line_number, .. } => Some(*line_number),
       }
     }
     #[inline]
     fn column_number<'i>(
       &self,
       scope: &mut v8::PinScope<'s, 'i>,
-    ) -> v8::Local<'s, v8::Value> {
+    ) -> Option<v8::Local<'s, v8::Value>> {
       match self {
-        Self::Ref(array) => array.get_index(scope, 2).unwrap(),
-        Self::Value { column_number, .. } => *column_number,
+        Self::Ref(array) => array.get_index(scope, 2),
+        Self::Value { column_number, .. } => Some(*column_number),
       }
     }
   }
@@ -1420,7 +1546,7 @@ pub mod callsite_fns {
     line_number: MaybeValue<'s>,
     column_number: MaybeValue<'s>,
   ) -> Option<(String, i64, i64)> {
-    let file_name = serde_v8::to_utf8(file_name?.try_cast().ok()?, scope);
+    let file_name = capped_string(scope, file_name?.try_cast().ok()?);
     let convert::Number(line_number) =
       FromV8::from_v8(scope, line_number?).ok()?;
     let convert::Number(column_number) =
@@ -1469,24 +1595,26 @@ pub mod callsite_fns {
       &[],
     );
 
-    let info = v8::Array::new(scope, 3);
-
     // if the types are right, apply the source map, otherwise just take them as is
     if let Some((mapped_file_name, mapped_line_number, mapped_column_number)) =
       maybe_apply_source_map(scope, file_name, line_number, column_number)
+      && let Ok(mapped_file_name) = crate::FastString::from(
+        maybe_to_path_str(&mapped_file_name).unwrap_or(mapped_file_name),
+      )
+      .v8_string(scope)
     {
-      let mapped_file_name_trimmed =
-        maybe_to_path_str(&mapped_file_name).unwrap_or(mapped_file_name);
-      let mapped_file_name = crate::FastString::from(mapped_file_name_trimmed)
-        .v8_string(scope)
-        .unwrap();
       let Ok(mapped_line_number) =
         convert::Number(mapped_line_number).to_v8(scope);
       let Ok(mapped_column_number) =
         convert::Number(mapped_column_number).to_v8(scope);
-      info.set_index(scope, 0, mapped_file_name.into());
-      info.set_index(scope, 1, mapped_line_number);
-      info.set_index(scope, 2, mapped_column_number);
+      let info = v8::Array::new_with_elements(
+        scope,
+        &[
+          mapped_file_name.into(),
+          mapped_line_number,
+          mapped_column_number,
+        ],
+      );
       callsite.set_private(scope, key, info.into());
       Some(SourceMappedCallsiteInfo::Value {
         file_name: mapped_file_name.into(),
@@ -1499,9 +1627,10 @@ pub mod callsite_fns {
         line_number.unwrap_or_else(|| v8::undefined(scope).into());
       let column_number =
         column_number.unwrap_or_else(|| v8::undefined(scope).into());
-      info.set_index(scope, 0, file_name);
-      info.set_index(scope, 1, line_number);
-      info.set_index(scope, 2, column_number);
+      let info = v8::Array::new_with_elements(
+        scope,
+        &[file_name, line_number, column_number],
+      );
       callsite.set_private(scope, key, info.into());
       Some(SourceMappedCallsiteInfo::Ref(info))
     }
@@ -1518,8 +1647,10 @@ pub mod callsite_fns {
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue<'_>,
   ) {
-    if let Some(info) = source_mapped_call_site_info(scope, args.this()) {
-      rv.set(info.file_name(scope));
+    if let Some(info) = source_mapped_call_site_info(scope, args.this())
+      && let Some(file_name) = info.file_name(scope)
+    {
+      rv.set(file_name);
     }
   }
 
@@ -1528,8 +1659,10 @@ pub mod callsite_fns {
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue<'_>,
   ) {
-    if let Some(info) = source_mapped_call_site_info(scope, args.this()) {
-      rv.set(info.line_number(scope));
+    if let Some(info) = source_mapped_call_site_info(scope, args.this())
+      && let Some(line_number) = info.line_number(scope)
+    {
+      rv.set(line_number);
     }
   }
 
@@ -1538,8 +1671,10 @@ pub mod callsite_fns {
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue<'_>,
   ) {
-    if let Some(info) = source_mapped_call_site_info(scope, args.this()) {
-      rv.set(info.column_number(scope));
+    if let Some(info) = source_mapped_call_site_info(scope, args.this())
+      && let Some(column_number) = info.column_number(scope)
+    {
+      rv.set(column_number);
     }
   }
 
@@ -1556,14 +1691,15 @@ pub mod callsite_fns {
     GET_SCRIPT_NAME_OR_SOURCE_URL
   );
 
-  // the bulk of the to_string logic
+  // the bulk of the to_string logic. User code calls it and chooses the names,
+  // so each text is copied through `capped_string`.
   fn to_string_inner<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     this: v8::Local<'s, v8::Object>,
     orig: v8::Local<'s, v8::Object>,
     orig_to_string_v8: v8::Local<'s, v8::String>,
   ) -> Option<v8::Local<'s, v8::String>> {
-    let orig_to_string = serde_v8::to_utf8(orig_to_string_v8, scope);
+    let orig_to_string = capped_string(scope, orig_to_string_v8);
     // `this[kOriginalCallsite].getFileName()`
     let orig_file_name =
       call_method::<v8::Value>(scope, orig, GET_FILE_NAME, &[])
@@ -1574,27 +1710,31 @@ pub mod callsite_fns {
     let orig_column_number =
       call_method::<v8::Value>(scope, orig, GET_COLUMN_NUMBER, &[])
         .and_then(|v| v.try_cast::<v8::Number>().ok())?;
-    let orig_file_name = serde_v8::to_utf8(orig_file_name, scope);
+    let orig_file_name = capped_string(scope, orig_file_name);
     let orig_line_number = orig_line_number.value() as i64;
     let orig_column_number = orig_column_number.value() as i64;
     let orig_file_name_line_col =
       fmt_file_line_col(&orig_file_name, orig_line_number, orig_column_number);
     let mapped = source_mapped_call_site_info(scope, this)?;
-    let mapped_file_name = mapped.file_name(scope).to_rust_string_lossy(scope);
+    let mapped_file_name = mapped.file_name(scope)?;
+    let mapped_file_name = capped_display(scope, mapped_file_name);
     let mapped_line_num = mapped
-      .line_number(scope)
+      .line_number(scope)?
       .try_cast::<v8::Number>()
       .ok()
       .map(|n| n.value() as i64)?;
-    let mapped_col_num =
-      mapped.column_number(scope).cast::<v8::Number>().value() as i64;
+    let mapped_col_num = mapped
+      .column_number(scope)?
+      .try_cast::<v8::Number>()
+      .ok()
+      .map(|n| n.value() as i64)?;
     let file_name_line_col =
       fmt_file_line_col(&mapped_file_name, mapped_line_num, mapped_col_num);
     // replace file URL with file path, and source map in original `toString`
     let to_string = orig_to_string
       .replace(&orig_file_name_line_col, &file_name_line_col)
       .replace(&orig_file_name, &mapped_file_name); // maybe unnecessary?
-    Some(crate::FastString::from(to_string).v8_string(scope).unwrap())
+    crate::FastString::from(to_string).v8_string(scope).ok()
   }
 
   fn fmt_file_line_col(file: &str, line: i64, col: i64) -> String {
@@ -1703,6 +1843,25 @@ fn prepare_stack_trace_inner<'s, 'i, const PATCH_CALLSITES: bool>(
   error: v8::Local<'s, v8::Value>,
   callsites: v8::Local<'s, v8::Array>,
 ) -> v8::Local<'s, v8::Value> {
+  let stack = prepare_stack_trace::<PATCH_CALLSITES>(scope, error, callsites);
+  // V8 takes the value this callback returns as the stack even when a
+  // termination stopped code it ran, such as a getter of the error's name,
+  // and the code that read the stack runs on. A termination the embedder
+  // requested is requested again, for the next interrupt check.
+  if scope.is_execution_terminating()
+    && crate::EmbedderTermination::is_requested_on(scope)
+  {
+    scope.terminate_execution();
+  }
+  stack
+}
+
+#[inline(always)]
+fn prepare_stack_trace<'s, 'i, const PATCH_CALLSITES: bool>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  error: v8::Local<'s, v8::Value>,
+  callsites: v8::Local<'s, v8::Array>,
+) -> v8::Local<'s, v8::Value> {
   // stash the callsites on the error object. this is used by `JsError::from_exception_inner`
   // to get more details on an error, because the v8 StackFrame API is missing some info.
   if let Ok(obj) = error.try_cast::<v8::Object>() {
@@ -1710,7 +1869,10 @@ fn prepare_stack_trace_inner<'s, 'i, const PATCH_CALLSITES: bool>(
     obj.set_private(scope, key, callsites.into());
   }
 
-  // `globalThis.Error.prepareStackTrace`
+  // `globalThis.Error.prepareStackTrace`. Both reads can run getters of the
+  // caller, and a read that a termination stopped makes no other V8 call. The
+  // next one would clear the termination, so the stack is then left
+  // undefined at once.
   let global = scope.get_current_context().global(scope);
   let global_error =
     get_property(scope, global, ERROR).and_then(|g| g.try_cast().ok());
@@ -1718,6 +1880,9 @@ fn prepare_stack_trace_inner<'s, 'i, const PATCH_CALLSITES: bool>(
     get_property(scope, g, PREPARE_STACK_TRACE)
       .and_then(|f| f.try_cast::<v8::Function>().ok())
   });
+  if scope.is_execution_terminating() {
+    return v8::undefined(scope).into();
+  }
 
   // Note that the callback is called _instead_ of `Error.prepareStackTrace`
   // so we have to explicitly call the global function
@@ -1801,15 +1966,24 @@ pub fn format_stack_trace<'s, 'i>(
   let mut result = String::new();
 
   if let Ok(obj) = error.try_cast() {
-    // Write out the error name + message, if any
+    // Write out the error name + message, if any. Each read and conversion
+    // can run code of the caller. A termination that stops it is cleared by
+    // the next V8 call, so the stack is then left undefined at once, before
+    // the frames run more of that code.
     let msg = get_property(scope, obj, v8_static_strings::MESSAGE)
       .filter(|v| !v.is_undefined())
-      .map(|v| v.to_rust_string_lossy(scope))
+      .map(|v| capped_display(scope, v))
       .unwrap_or_default();
+    if scope.is_execution_terminating() {
+      return v8::undefined(scope).into();
+    }
     let name = get_property(scope, obj, v8_static_strings::NAME)
       .filter(|v| !v.is_undefined())
-      .map(|v| v.to_rust_string_lossy(scope))
+      .map(|v| capped_display(scope, v))
       .unwrap_or_else(|| GENERIC_ERROR.to_string());
+    if scope.is_execution_terminating() {
+      return v8::undefined(scope).into();
+    }
 
     match (!msg.is_empty(), !name.is_empty()) {
       (true, true) => write!(result, "{}: {}", name, msg).unwrap(),
@@ -1819,17 +1993,22 @@ pub fn format_stack_trace<'s, 'i>(
     }
   }
 
-  // format each stack frame
+  // format each stack frame. `Error.stackTraceLimit` sets how many there are,
+  // and user code can raise it, so frames stop once the text passes
+  // MAX_ERROR_TEXT_BYTES.
   for i in 0..callsites.length() {
+    if result.len() > MAX_ERROR_TEXT_BYTES {
+      break;
+    }
     let callsite = callsites.get_index(scope, i).unwrap().cast::<v8::Object>();
     v8::tc_scope!(let tc_scope, scope);
 
     let Some(frame) = JsStackFrame::from_callsite_object(tc_scope, callsite)
     else {
-      let message = tc_scope
+      let exception = tc_scope
         .exception()
-        .expect("JsStackFrame::from_callsite_object raised an exception")
-        .to_rust_string_lossy(tc_scope);
+        .expect("JsStackFrame::from_callsite_object raised an exception");
+      let message = capped_display(tc_scope, exception);
       #[allow(clippy::print_stderr)]
       {
         eprintln!(
@@ -1846,8 +2025,13 @@ pub fn format_stack_trace<'s, 'i>(
     .unwrap();
   }
 
-  let result = v8::String::new(scope, &result).unwrap();
-  result.into()
+  // `name` and `message` are user values, so the text can exceed the longest
+  // string V8 accepts. The stack is then undefined, as when a user
+  // `prepareStackTrace` throws.
+  match v8::String::new(scope, &result) {
+    Some(result) => result.into(),
+    None => v8::undefined(scope).into(),
+  }
 }
 
 /// Formats an error without using ansi colors.
@@ -2026,14 +2210,18 @@ pub fn throw_error_js_error_class<'s, 'i>(
   scope: &mut v8::PinCallbackScope<'s, 'i>,
   err: &dyn JsErrorClass,
 ) {
-  let exc = to_v8_error(scope, err);
-  scope.throw_exception(exc);
+  throw_v8_error(scope, err);
 }
 
 pub fn throw_error_one_byte<'s, 'i>(
   scope: &mut v8::PinCallbackScope<'s, 'i>,
   message: &str,
 ) {
+  // A thrown error would replace a pending termination with one the calling
+  // code can catch.
+  if scope.is_execution_terminating() {
+    return;
+  }
   let msg = deno_core::v8::String::new_from_one_byte(
     scope,
     message.as_bytes(),

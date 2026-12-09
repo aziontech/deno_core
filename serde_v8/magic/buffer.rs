@@ -107,26 +107,115 @@ impl ToV8 for ToJsBuffer {
     &self,
     scope: &mut v8::PinScope<'scope, 'i>,
   ) -> Result<v8::Local<'scope, v8::Value>, crate::Error> {
-    let buf: Box<[u8]> =
+    let mut buf: Box<[u8]> =
       self.0.borrow_mut().take().expect("RustToV8Buf was empty");
 
-    if buf.is_empty() {
-      let ab = v8::ArrayBuffer::new(scope, 0);
-      return Ok(
-        v8::Uint8Array::new(scope, ab, 0, 0)
-          .expect("Failed to create Uint8Array")
-          .into(),
-      );
-    }
     let buf_len: usize = buf.len();
-    let backing_store =
-      v8::ArrayBuffer::new_backing_store_from_boxed_slice(buf);
-    let backing_store_shared = backing_store.make_shared();
-    let ab = v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared);
+    let ab = if buf.is_empty() {
+      v8::ArrayBuffer::new(scope, 0)
+    } else {
+      let reservation = reserve_for_js(scope, buf_len)?;
+      let data = buf.as_mut_ptr() as *mut std::ffi::c_void;
+      // SAFETY: `data` points to the `buf_len` bytes of `buf`, which stay in
+      // place on the heap while the store owns `buf`.
+      let backing_store =
+        unsafe { backing_store_from_owner(buf, data, buf_len, reservation) };
+      v8::ArrayBuffer::with_backing_store(scope, &backing_store.make_shared())
+    };
     Ok(
       v8::Uint8Array::new(scope, ab, 0, buf_len)
         .expect("Failed to create Uint8Array")
         .into(),
     )
   }
+}
+
+/// Counts `len` bytes that Rust already holds and hands to JS against the
+/// embedder's limit, through the `v8::ArrayBufferAllocatorHandle` the embedder
+/// stored in the isolate, as the isolate's `ArrayBuffer` allocator counts an
+/// `ArrayBuffer` the code makes. Fails when the allocator refuses them. An
+/// isolate without the handle counts nothing and returns `None`.
+pub fn reserve_for_js(
+  isolate: &mut v8::Isolate,
+  len: usize,
+) -> Result<Option<v8::AllocatorReservation>, crate::Error> {
+  match isolate.get_slot::<v8::ArrayBufferAllocatorHandle>() {
+    Some(allocator) => allocator
+      .reserve(len)
+      .map(Some)
+      .ok_or(crate::Error::ArrayBufferAllocationFailed),
+    None => Ok(None),
+  }
+}
+
+/// Returns a backing store over `len` bytes at `data`, which `owner` holds,
+/// without a copy. The store keeps `owner` and `reservation`, from
+/// `reserve_for_js`, and drops both when V8 frees it, on any thread.
+///
+/// # Safety
+///
+/// `data` points to `len` initialized bytes that `owner` owns, which stay
+/// valid and in place until `owner` is dropped and which nothing but the store
+/// reads or writes meanwhile.
+pub unsafe fn backing_store_from_owner<O: Send + 'static>(
+  owner: O,
+  data: *mut std::ffi::c_void,
+  len: usize,
+  reservation: Option<v8::AllocatorReservation>,
+) -> v8::UniqueRef<v8::BackingStore> {
+  if let Some(reservation) = reservation {
+    // SAFETY: the caller guarantees `data` and `len`.
+    return unsafe { reservation.into_backing_store(owner, data, len) };
+  }
+
+  unsafe extern "C" fn drop_owner<O>(
+    _data: *mut std::ffi::c_void,
+    _len: usize,
+    owner: *mut std::ffi::c_void,
+  ) {
+    // SAFETY: `owner` is the box `backing_store_from_owner` gave the store.
+    drop(unsafe { Box::from_raw(owner as *mut O) });
+  }
+
+  let owner = Box::into_raw(Box::new(owner));
+  // SAFETY: the caller guarantees `data` and `len`, and `drop_owner` drops
+  // `owner` once, when V8 frees the store.
+  unsafe {
+    v8::ArrayBuffer::new_backing_store_from_ptr(
+      data,
+      len,
+      drop_owner::<O>,
+      owner as *mut std::ffi::c_void,
+    )
+  }
+}
+
+/// Returns the backing store of an `ArrayBuffer` that Rust hands to JS, with
+/// `len` bytes that `fill` writes, for bytes Rust does not hold yet. The bytes come from the isolate's
+/// `ArrayBuffer` allocator, through the `v8::ArrayBufferAllocatorHandle` the
+/// embedder stored in the isolate, so that they count against the embedder's
+/// limit as an `ArrayBuffer` the code makes does. Fails when the allocator
+/// refuses them. An isolate without the handle allocates through V8.
+pub fn backing_store_for_js(
+  isolate: &mut v8::Isolate,
+  len: usize,
+  fill: impl FnOnce(&v8::Isolate, &mut [u8]),
+) -> Result<v8::SharedRef<v8::BackingStore>, crate::Error> {
+  let backing_store = match isolate.get_slot::<v8::ArrayBufferAllocatorHandle>()
+  {
+    Some(allocator) => allocator
+      .new_backing_store(len, |bytes| fill(isolate, bytes))
+      .ok_or(crate::Error::ArrayBufferAllocationFailed)?,
+    None => {
+      let backing_store = v8::ArrayBuffer::new_backing_store(isolate, len);
+      if let Some(data) = backing_store.data() {
+        // SAFETY: the store holds `len` bytes that nothing else references.
+        fill(isolate, unsafe {
+          std::slice::from_raw_parts_mut(data.as_ptr() as *mut u8, len)
+        });
+      }
+      backing_store
+    }
+  };
+  Ok(backing_store.make_shared())
 }

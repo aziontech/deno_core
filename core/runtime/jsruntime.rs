@@ -2679,6 +2679,13 @@ impl JsRuntime {
       };
 
       let res = res.unwrap(scope);
+      // A termination served while the result was mapped is still pending.
+      // Any JS this tick ran before `eventLoopTick` would drop it, and the code
+      // would see the op's result.
+      if scope.is_execution_terminating() {
+        let undefined = v8::undefined(scope).into();
+        return exception_to_err_result(scope, undefined, false, true);
+      }
 
       {
         let op_ctx = &context_state.op_ctxs[op_id as usize];
@@ -2737,17 +2744,14 @@ impl JsRuntime {
       std::mem::swap(&mut *pending_rejections, &mut rejections);
       drop(pending_rejections);
 
-      let arr = v8::Array::new(scope, (rejections.len() * 2) as i32);
-      let mut index = 0;
-      for rejection in rejections.into_iter() {
-        let value = v8::Local::new(scope, rejection.0);
-        arr.set_index(scope, index, value.into());
-        index += 1;
-        let value = v8::Local::new(scope, rejection.1);
-        arr.set_index(scope, index, value);
-        index += 1;
+      // Own elements: setting an index of a new array would run a setter the
+      // code put on `Array.prototype`.
+      let mut elements = Vec::with_capacity(rejections.len() * 2);
+      for (promise, reason) in rejections {
+        elements.push(v8::Local::new(scope, promise).into());
+        elements.push(v8::Local::new(scope, reason));
       }
-      arr.into()
+      v8::Array::new_with_elements(scope, &elements).into()
     } else {
       undefined
     };
@@ -2759,24 +2763,20 @@ impl JsRuntime {
     let timers = match context_state.timers.poll_timers(cx) {
       Poll::Ready(timers) => {
         let traces_enabled = context_state.activity_traces.is_enabled();
-        let arr = v8::Array::new(scope, (timers.len() * 3) as _);
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..timers.len() {
+        let mut elements = Vec::with_capacity(timers.len() * 3);
+        for (id, (function, depth)) in &timers {
           if traces_enabled {
             // Timer and interval traces both use RuntimeActivityType::Timer
             context_state
               .activity_traces
-              .complete(RuntimeActivityType::Timer, timers[i].0 as _);
+              .complete(RuntimeActivityType::Timer, *id as _);
           }
           // depth, id, function
-          let value = v8::Integer::new(scope, timers[i].1.1 as _);
-          arr.set_index(scope, (i * 3) as _, value.into());
-          let value = v8::Number::new(scope, timers[i].0 as _);
-          arr.set_index(scope, (i * 3 + 1) as _, value.into());
-          let value = v8::Local::new(scope, timers[i].1.0.clone());
-          arr.set_index(scope, (i * 3 + 2) as _, value.into());
+          elements.push(v8::Integer::new(scope, *depth as _).into());
+          elements.push(v8::Number::new(scope, *id as _).into());
+          elements.push(v8::Local::new(scope, function).into());
         }
-        arr.into()
+        v8::Array::new_with_elements(scope, &elements).into()
       }
       _ => undefined,
     };

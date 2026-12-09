@@ -20,6 +20,7 @@ use crate::stats::RuntimeActivityType;
 use deno_error::JsErrorBox;
 use serde::Serialize;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use v8::ValueDeserializerHelper;
 use v8::ValueSerializerHelper;
@@ -380,11 +381,19 @@ pub fn op_encode<'s, 'i>(
 ) -> Result<v8::Local<'s, v8::Uint8Array>, JsErrorBox> {
   let text = v8::Local::<v8::String>::try_from(text)
     .map_err(|_| JsErrorBox::type_error("Invalid argument"))?;
-  let text_str = serde_v8::to_utf8(text, scope);
-  let bytes = text_str.into_bytes();
-  let len = bytes.len();
+  // The text is written straight into the counted buffer, so no copy of it
+  // outside the embedder's limit is made first.
+  let len = text.utf8_length(scope);
   let backing_store =
-    v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    serde_v8::backing_store_for_js(scope, len, |isolate, bytes| {
+      text.write_utf8_v2(
+        isolate,
+        bytes,
+        v8::WriteFlags::kReplaceInvalidUtf8,
+        None,
+      );
+    })
+    .map_err(JsErrorBox::from_err)?;
   let buffer = v8::ArrayBuffer::with_backing_store(scope, &backing_store);
   let u8array = v8::Uint8Array::new(scope, buffer, 0, len).unwrap();
   Ok(u8array)
@@ -421,49 +430,211 @@ pub fn op_decode<'s, 'i>(
 
 struct SerializeDeserialize<'a> {
   host_objects: Option<v8::Local<'a, v8::Array>>,
+  /// Called with a host object that is not in `host_objects`, and answers the
+  /// index the deserialization finds its clone at, or `undefined` when the
+  /// object has no clone, which refuses it.
+  host_object_cloner: Option<v8::Local<'a, v8::Function>>,
   error_callback: Option<v8::Local<'a, v8::Function>>,
   for_storage: bool,
   host_object_brand: Option<v8::Global<v8::Symbol>>,
+  transfers: Option<Rc<TransferEntries>>,
+}
+
+/// The entries of one message in the isolate's transfer store. They leave the
+/// store when the last reference to this is dropped, unless `keep` left them
+/// for the deserialization that takes them. A serialization that fails then
+/// leaves none behind, and a deserialization removes the entries of its
+/// message that it did not take, whether it succeeds or fails.
+struct TransferEntries {
+  store: crate::SharedArrayBufferStore,
+  ids: RefCell<Vec<u32>>,
+  kept: std::cell::Cell<bool>,
+}
+
+impl TransferEntries {
+  fn new(scope: &v8::Isolate) -> Option<Rc<Self>> {
+    let state = JsRuntime::state_from(scope);
+    let store = state.shared_array_buffer_store.clone()?;
+    Some(Rc::new(Self {
+      store,
+      ids: RefCell::new(Vec::new()),
+      kept: std::cell::Cell::new(false),
+    }))
+  }
+
+  fn insert(&self, backing_store: v8::SharedRef<v8::BackingStore>) -> u32 {
+    let id = self.store.insert(backing_store);
+    self.own(id);
+    id
+  }
+
+  /// Takes the ownership of an entry already in the store.
+  fn own(&self, id: u32) {
+    self.ids.borrow_mut().push(id);
+  }
+
+  fn keep(&self) {
+    self.kept.set(true);
+  }
+}
+
+impl Drop for TransferEntries {
+  fn drop(&mut self) {
+    if self.kept.get() {
+      return;
+    }
+    for id in self.ids.get_mut().drain(..) {
+      self.store.take(id);
+    }
+  }
+}
+
+/// Throws the error of a value or a transfer list that cannot be cloned: the one
+/// `error_callback` throws for `message`, or a `TypeError` without a callback.
+fn throw_data_clone_error<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  error_callback: Option<v8::Local<'_, v8::Function>>,
+  message: v8::Local<'s, v8::String>,
+) {
+  if let Some(cb) = error_callback {
+    v8::tc_scope!(let scope, scope);
+
+    let undefined = v8::undefined(scope).into();
+    cb.call(scope, undefined, &[message.into()]);
+    if scope.has_caught() || scope.has_terminated() {
+      scope.rethrow();
+      return;
+    };
+  }
+  let error = v8::Exception::type_error(scope, message);
+  scope.throw_exception(error);
+}
+
+/// `throw_data_clone_error` for a message of the runtime's.
+fn refuse_transfer<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  error_callback: Option<v8::Local<'s, v8::Function>>,
+  message: &str,
+) {
+  match v8::String::new(scope, message) {
+    Some(message) => throw_data_clone_error(scope, error_callback, message),
+    None => {
+      // Only a message past the longest V8 string fails, and these are short.
+      let error = v8::Exception::type_error(scope, v8::String::empty(scope));
+      scope.throw_exception(error);
+    }
+  }
+}
+
+/// A buffer of a transfer list, checked and registered before the serialization
+/// and transferred after it.
+struct ListedBuffer<'s> {
+  index: u32,
+  buffer: v8::Local<'s, v8::ArrayBuffer>,
+}
+
+/// Refuses the clone when a getter or the transfer callback detached a listed
+/// buffer since the serialization registered it, and says whether it did. The
+/// store holds the backing store each buffer had when it was listed, so such a
+/// buffer must not be transferred again.
+fn refuse_buffer_detached_since_listed<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  error_callback: Option<v8::Local<'s, v8::Function>>,
+  listed: &[ListedBuffer<'s>],
+) -> bool {
+  let Some(detached) = listed.iter().find(|listed| {
+    listed.buffer.was_detached() || !listed.buffer.is_detachable()
+  }) else {
+    return false;
+  };
+  let index = detached.index;
+  refuse_transfer(
+    scope,
+    error_callback,
+    &format!(
+      "ArrayBuffer at index {index} was detached during the serialization"
+    ),
+  );
+  true
+}
+
+/// Reads the store ids a message lists into the entries `owner` removes when it
+/// drops, and returns them with whether an item was refused. Every item that
+/// can be read is owned, so a refused list leaves none of its entries. An item
+/// that is not a store id, an integer from 0 to `u32::MAX`, is refused and not
+/// converted, since a conversion would name another entry. An item whose read
+/// throws is skipped and the first such exception goes to `thrown`, for the
+/// caller to throw once every list is read. `None` when a termination stopped
+/// the reading, which leaves it pending and the later items unowned.
+fn own_listed_ids<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  owner: &TransferEntries,
+  ids: v8::Local<'s, v8::Array>,
+  thrown: &mut Option<v8::Local<'s, v8::Value>>,
+) -> Option<(Vec<u32>, bool)> {
+  let mut owned = Vec::with_capacity(ids.length() as usize);
+  let mut refused = false;
+  for i in 0..ids.length() {
+    v8::tc_scope!(let scope, scope);
+    let Some(item) = ids.get_index(scope, i) else {
+      match scope.exception() {
+        Some(exception) if !scope.has_terminated() => {
+          thrown.get_or_insert(exception);
+          continue;
+        }
+        _ => {
+          scope.rethrow();
+          return None;
+        }
+      }
+    };
+    let id = v8::Local::<v8::Number>::try_from(item)
+      .ok()
+      .map(|number| number.value())
+      .filter(|id| id.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(id));
+    match id {
+      Some(id) => {
+        owner.own(id as u32);
+        owned.push(id as u32);
+      }
+      None => refused = true,
+    }
+  }
+  Some((owned, refused))
+}
+
+/// `value` as one of the id lists of a message, or the error that refuses it.
+fn listed_ids_array<'s>(
+  value: Option<v8::Local<'s, v8::Value>>,
+  list: &str,
+) -> Result<Option<v8::Local<'s, v8::Array>>, JsErrorBox> {
+  value
+    .map(|value| {
+      v8::Local::<v8::Array>::try_from(value)
+        .map_err(|_| JsErrorBox::type_error(format!("{list} not an array")))
+    })
+    .transpose()
 }
 
 impl v8::ValueSerializerImpl for SerializeDeserialize<'_> {
-  #[allow(unused_variables)]
   fn throw_data_clone_error<'s, 'i>(
     &self,
     scope: &mut v8::PinScope<'s, 'i>,
     message: v8::Local<'s, v8::String>,
   ) {
-    if let Some(cb) = self.error_callback {
-      v8::tc_scope!(let scope, scope);
-
-      let undefined = v8::undefined(scope).into();
-      cb.call(scope, undefined, &[message.into()]);
-      if scope.has_caught() || scope.has_terminated() {
-        scope.rethrow();
-        return;
-      };
-    }
-    let error = v8::Exception::type_error(scope, message);
-    scope.throw_exception(error);
+    throw_data_clone_error(scope, self.error_callback, message);
   }
 
   fn get_shared_array_buffer_id<'s, 'i>(
     &self,
-    scope: &mut v8::PinScope<'s, 'i>,
+    _scope: &mut v8::PinScope<'s, 'i>,
     shared_array_buffer: v8::Local<'s, v8::SharedArrayBuffer>,
   ) -> Option<u32> {
     if self.for_storage {
       return None;
     }
-    let state = JsRuntime::state_from(scope);
-    match &state.shared_array_buffer_store {
-      Some(shared_array_buffer_store) => {
-        let backing_store = shared_array_buffer.get_backing_store();
-        let id = shared_array_buffer_store.insert(backing_store);
-        Some(id)
-      }
-      _ => None,
-    }
+    let transfers = self.transfers.as_ref()?;
+    Some(transfers.insert(shared_array_buffer.get_backing_store()))
   }
 
   fn get_wasm_module_transfer_id<'s, 'i>(
@@ -499,7 +670,11 @@ impl v8::ValueSerializerImpl for SerializeDeserialize<'_> {
     match &self.host_object_brand {
       Some(symbol) => {
         let key = v8::Local::new(scope, symbol);
-        object.has_own_property(scope, key.into())
+        if holds_brand(scope, object, key)? {
+          return Some(true);
+        }
+        let cloneable = cloneable_host_object_key(scope);
+        object.has_private(scope, cloneable)
       }
       _ => Some(false),
     }
@@ -513,11 +688,22 @@ impl v8::ValueSerializerImpl for SerializeDeserialize<'_> {
   ) -> Option<bool> {
     if let Some(host_objects) = self.host_objects {
       for i in 0..host_objects.length() {
-        let value = host_objects.get_index(scope, i).unwrap();
+        // The array is the caller's, and a read can run its code. One that
+        // threw or that a termination stopped leaves that pending.
+        let value = host_objects.get_index(scope, i)?;
         if value == object {
           value_serializer.write_uint32(i);
           return Some(true);
         }
+      }
+    }
+    if let Some(cloner) = self.host_object_cloner {
+      let undefined = v8::undefined(scope).into();
+      let index = cloner.call(scope, undefined, &[object.into()])?;
+      if !index.is_undefined() {
+        let index = index.uint32_value(scope)?;
+        value_serializer.write_uint32(index);
+        return Some(true);
       }
     }
     let message = v8::String::new(scope, "Unsupported object type").unwrap();
@@ -539,6 +725,15 @@ impl v8::ValueDeserializerImpl for SerializeDeserialize<'_> {
     match &state.shared_array_buffer_store {
       Some(shared_array_buffer_store) => {
         let backing_store = shared_array_buffer_store.take(transfer_id)?;
+        // V8 ends the process for a SharedArrayBuffer over a backing store
+        // that is not shared.
+        if !backing_store.is_shared() {
+          let message =
+            v8::String::new(scope, "shared array buffer is an ArrayBuffer")?;
+          let error = v8::Exception::type_error(scope, message);
+          scope.throw_exception(error);
+          return None;
+        }
         let shared_array_buffer =
           v8::SharedArrayBuffer::with_backing_store(scope, &backing_store);
         Some(shared_array_buffer)
@@ -589,9 +784,64 @@ impl v8::ValueDeserializerImpl for SerializeDeserialize<'_> {
   }
 }
 
+/// Whether `object` holds the host object brand, or inherits it from a
+/// prototype that holds it as a data property: a class marks its prototype,
+/// and its instances and those of its subclasses are host objects. The first
+/// brand found on the chain decides. An own brand counts whatever its kind, as
+/// before: code can turn a port's fields into accessors, and the port stays a
+/// port. An inherited accessor is not a brand: code can define one on
+/// `Object.prototype`, and every plain object would then be refused. The walk
+/// reads descriptors and prototypes and runs no code of the caller, so a proxy
+/// ends it.
+fn holds_brand<'s>(
+  scope: &mut v8::PinScope<'s, '_>,
+  object: v8::Local<'s, v8::Object>,
+  brand: v8::Local<'s, v8::Symbol>,
+) -> Option<bool> {
+  let value_key = v8::String::new(scope, "value")?;
+  let mut holder = object;
+  loop {
+    if holder.is_proxy() {
+      return Some(false);
+    }
+    let descriptor = holder.get_own_property_descriptor(scope, brand.into())?;
+    if let Ok(descriptor) = v8::Local::<v8::Object>::try_from(descriptor) {
+      if holder == object {
+        return Some(true);
+      }
+      // A data descriptor has an own `value`, an accessor has `get` and `set`.
+      return descriptor.has_own_property(scope, value_key.into());
+    }
+    match v8::Local::<v8::Object>::try_from(holder.get_prototype(scope)?) {
+      Ok(prototype) => holder = prototype,
+      Err(_) => return Some(false),
+    }
+  }
+}
+
+/// The private key that marks an object the serializers clone through the
+/// caller's cloner. Code cannot read or set a private key.
+fn cloneable_host_object_key<'s>(
+  scope: &mut v8::PinScope<'s, '_>,
+) -> v8::Local<'s, v8::Private> {
+  let name = v8::String::new(scope, "Deno.core.cloneableHostObject").unwrap();
+  v8::Private::for_api(scope, Some(name))
+}
+
+/// Marks `object` as a host object that `structuredClone` and `postMessage`
+/// clone through a cloner instead of refusing it.
+#[op2(fast)]
+pub fn op_mark_cloneable_host_object(
+  scope: &mut v8::PinScope<'_, '_>,
+  object: v8::Local<v8::Object>,
+) {
+  let cloneable = cloneable_host_object_key(scope);
+  let marked = v8::Boolean::new(scope, true);
+  object.set_private(scope, cloneable, marked.into());
+}
+
 // May be reentrant in the case of errors.
 #[op2(reentrant)]
-#[buffer]
 pub fn op_serialize<'s, 'i>(
   scope: &mut v8::PinScope<'s, 'i>,
   value: v8::Local<'s, v8::Value>,
@@ -599,11 +849,22 @@ pub fn op_serialize<'s, 'i>(
   transferred_array_buffers: Option<v8::Local<'s, v8::Value>>,
   for_storage: bool,
   error_callback: Option<v8::Local<'s, v8::Value>>,
-) -> Result<Vec<u8>, JsErrorBox> {
+  before_transfer: Option<v8::Local<'s, v8::Value>>,
+  shared_array_buffers: Option<v8::Local<'s, v8::Value>>,
+  host_object_cloner: Option<v8::Local<'s, v8::Value>>,
+) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
+  let host_object_cloner = cloner_of(host_object_cloner)?;
   let error_callback = match error_callback {
     Some(cb) => Some(
       v8::Local::<v8::Function>::try_from(cb)
         .map_err(|_| JsErrorBox::type_error("Invalid error callback"))?,
+    ),
+    None => None,
+  };
+  let before_transfer = match before_transfer {
+    Some(cb) => Some(
+      v8::Local::<v8::Function>::try_from(cb)
+        .map_err(|_| JsErrorBox::type_error("Invalid transfer callback"))?,
     ),
     None => None,
   };
@@ -622,51 +883,89 @@ pub fn op_serialize<'s, 'i>(
     }
     None => None,
   };
+  let shared_array_buffers = match shared_array_buffers {
+    Some(value) => {
+      Some(v8::Local::<v8::Array>::try_from(value).map_err(|_| {
+        JsErrorBox::type_error("sharedArrayBuffers not an array")
+      })?)
+    }
+    None => None,
+  };
 
   let key = v8_static_strings::HOST_OBJECT.v8_string(scope).unwrap();
   let symbol = v8::Symbol::for_key(scope, key);
   let host_object_brand = Some(v8::Global::new(scope, symbol));
 
+  let transfers = TransferEntries::new(scope);
   let serialize_deserialize = Box::new(SerializeDeserialize {
     host_objects,
+    host_object_cloner,
     error_callback,
     for_storage,
     host_object_brand,
+    transfers: transfers.clone(),
   });
   let value_serializer = v8::ValueSerializer::new(scope, serialize_deserialize);
   value_serializer.write_header();
 
+  // The whole list is checked and registered before the serialization, and
+  // the buffers are detached only after it, as the HTML
+  // structured-serialize-with-transfer steps do. A getter of the value then
+  // reads the buffers as they are, and a refused clone leaves them attached.
+  let mut listed: Vec<ListedBuffer> = Vec::new();
+  let mut identities: HashMap<i32, Vec<usize>> = HashMap::new();
   if let Some(transferred_array_buffers) = transferred_array_buffers {
-    let state = JsRuntime::state_from(scope);
     for index in 0..transferred_array_buffers.length() {
       let i = v8::Number::new(scope, index as f64).into();
-      let buf = transferred_array_buffers.get(scope, i).unwrap();
+      // The array is the caller's, and a read or a write can run its code.
+      // One that threw or that a termination stopped leaves that pending,
+      // and an error of the op would replace it.
+      let Some(buf) = transferred_array_buffers.get(scope, i) else {
+        return Ok(v8::undefined(scope).into());
+      };
       let buf = v8::Local::<v8::ArrayBuffer>::try_from(buf).map_err(|_| {
         JsErrorBox::type_error(
           "item in transferredArrayBuffers not an ArrayBuffer",
         )
       })?;
-      if let Some(shared_array_buffer_store) = &state.shared_array_buffer_store
-      {
+      if let Some(transfers) = &transfers {
         if !buf.is_detachable() {
-          return Err(JsErrorBox::type_error(
-            "item in transferredArrayBuffers is not transferable",
-          ));
+          refuse_transfer(
+            scope,
+            error_callback,
+            "Cannot transfer object of unsupported type.",
+          );
+          return Ok(v8::undefined(scope).into());
         }
 
         if buf.was_detached() {
-          return Err(JsErrorBox::new(
-            "DOMExceptionOperationError",
-            format!("ArrayBuffer at index {index} is already detached"),
-          ));
+          refuse_transfer(
+            scope,
+            error_callback,
+            &format!("ArrayBuffer at index {index} is already detached"),
+          );
+          return Ok(v8::undefined(scope).into());
         }
 
-        let backing_store = buf.get_backing_store();
-        buf.detach(None);
-        let id = shared_array_buffer_store.insert(backing_store);
+        let same_hash =
+          identities.entry(buf.get_identity_hash().get()).or_default();
+        if same_hash.iter().any(|&seen| listed[seen].buffer == buf) {
+          refuse_transfer(
+            scope,
+            error_callback,
+            "Transfer list contains duplicate ArrayBuffer",
+          );
+          return Ok(v8::undefined(scope).into());
+        }
+        same_hash.push(listed.len());
+
+        let id = transfers.insert(buf.get_backing_store());
         value_serializer.transfer_array_buffer(id, buf);
+        listed.push(ListedBuffer { index, buffer: buf });
         let id = v8::Number::new(scope, id as f64).into();
-        transferred_array_buffers.set(scope, i, id);
+        if transferred_array_buffers.set(scope, i, id).is_none() {
+          return Ok(v8::undefined(scope).into());
+        }
       }
     }
   }
@@ -677,10 +976,64 @@ pub fn op_serialize<'s, 'i>(
   if scope.has_caught() || scope.has_terminated() {
     scope.rethrow();
     // Dummy value, this result will be discarded because an error was thrown.
-    Ok(vec![])
-  } else if let Some(true) = ret {
-    let vector = value_serializer.release();
-    Ok(vector)
+    return Ok(v8::undefined(scope).into());
+  }
+  if let Some(true) = ret {
+    // The buffers are checked before the callback, which can give up the ids
+    // of the transferred ports, and again after it, since it can run code of
+    // the caller.
+    if refuse_buffer_detached_since_listed(scope, error_callback, &listed) {
+      scope.rethrow();
+      return Ok(v8::undefined(scope).into());
+    }
+    if let Some(cb) = before_transfer {
+      // An error of the callback refuses the clone.
+      let undefined = v8::undefined(scope).into();
+      cb.call(scope, undefined, &[]);
+      if scope.has_caught() || scope.has_terminated() {
+        scope.rethrow();
+        return Ok(v8::undefined(scope).into());
+      }
+      if refuse_buffer_detached_since_listed(scope, error_callback, &listed) {
+        scope.rethrow();
+        return Ok(v8::undefined(scope).into());
+      }
+    }
+    // No code of the caller runs from here on. The shared buffers of the
+    // value go with the message, so that its deserialization, or the code
+    // that drops it, removes the entries it does not take.
+    if let (Some(shared_array_buffers), Some(transfers)) =
+      (shared_array_buffers, &transfers)
+    {
+      let shared_ids = transfers.ids.borrow()[listed.len()..].to_vec();
+      for (i, id) in shared_ids.into_iter().enumerate() {
+        let id = v8::Number::new(scope, id as f64).into();
+        if shared_array_buffers
+          .set_index(scope, i as u32, id)
+          .is_none()
+        {
+          return Ok(v8::undefined(scope).into());
+        }
+      }
+    }
+    // The serializer's buffer goes to JS without a copy and stays in the
+    // isolate's external memory count.
+    let buffer = value_serializer.release();
+    let len = buffer.len();
+    let store = buffer.into_backing_store().make_shared();
+    let array_buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    v8::ArrayBufferAllocatorHandle::report_to_v8(scope);
+    let data =
+      v8::Uint8Array::new(scope, array_buffer, 0, len).ok_or_else(|| {
+        JsErrorBox::range_error(format!("Invalid typed array length: {len}"))
+      })?;
+    for listed in &listed {
+      listed.buffer.detach(None);
+    }
+    if let Some(transfers) = &transfers {
+      transfers.keep();
+    }
+    Ok(data.into())
   } else {
     Err(JsErrorBox::type_error("Failed to serialize response"))
   }
@@ -693,7 +1046,53 @@ pub fn op_deserialize<'s, 'i>(
   host_objects: Option<v8::Local<'s, v8::Value>>,
   transferred_array_buffers: Option<v8::Local<'s, v8::Value>>,
   for_storage: bool,
+  shared_array_buffers: Option<v8::Local<'s, v8::Value>>,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
+  // The entries the message lists, all owned before an id, a list or the
+  // bytes can be refused: dropping this removes those the deserialization did
+  // not take, when it fails or stops early. A list that is not an array names
+  // no entry that can be read.
+  let owner = TransferEntries::new(scope);
+  let transferred_array_buffers =
+    listed_ids_array(transferred_array_buffers, "transferredArrayBuffers");
+  let shared_array_buffers =
+    listed_ids_array(shared_array_buffers, "sharedArrayBuffers");
+  let mut transferred_ids = Vec::new();
+  let mut refused_list = None;
+  if let Some(owner) = &owner {
+    let mut thrown = None;
+    let lists = [
+      (&shared_array_buffers, "sharedArrayBuffers"),
+      (&transferred_array_buffers, "transferredArrayBuffers"),
+    ];
+    for (ids, list) in lists {
+      let Ok(Some(ids)) = ids else { continue };
+      let Some((owned, refused)) =
+        own_listed_ids(scope, owner, *ids, &mut thrown)
+      else {
+        return Ok(v8::undefined(scope).into());
+      };
+      if refused && refused_list.is_none() {
+        refused_list = Some(list);
+      }
+      if list == "transferredArrayBuffers" {
+        transferred_ids = owned;
+      }
+    }
+    // The getter's own error, rather than an error of the op.
+    if let Some(exception) = thrown {
+      scope.throw_exception(exception);
+      return Ok(v8::undefined(scope).into());
+    }
+  }
+  let transferred_array_buffers = transferred_array_buffers?;
+  shared_array_buffers?;
+  if let Some(list) = refused_list {
+    return Err(JsErrorBox::type_error(format!(
+      "item in {list} not a store id"
+    )));
+  }
+
   let host_objects = match host_objects {
     Some(value) => Some(
       v8::Local::<v8::Array>::try_from(value)
@@ -701,20 +1100,14 @@ pub fn op_deserialize<'s, 'i>(
     ),
     None => None,
   };
-  let transferred_array_buffers = match transferred_array_buffers {
-    Some(value) => {
-      Some(v8::Local::<v8::Array>::try_from(value).map_err(|_| {
-        JsErrorBox::type_error("transferredArrayBuffers not an array")
-      })?)
-    }
-    None => None,
-  };
 
   let serialize_deserialize = Box::new(SerializeDeserialize {
     host_objects,
+    host_object_cloner: None,
     error_callback: None,
     for_storage,
     host_object_brand: None,
+    transfers: None,
   });
   let value_deserializer =
     v8::ValueDeserializer::new(scope, serialize_deserialize, &zero_copy);
@@ -725,59 +1118,124 @@ pub fn op_deserialize<'s, 'i>(
     return Err(JsErrorBox::range_error("could not deserialize value"));
   }
 
-  if let Some(transferred_array_buffers) = transferred_array_buffers {
-    let state = JsRuntime::state_from(scope);
-    if let Some(shared_array_buffer_store) = &state.shared_array_buffer_store {
-      for i in 0..transferred_array_buffers.length() {
-        let i = v8::Number::new(scope, i as f64).into();
-        let id_val = transferred_array_buffers.get(scope, i).unwrap();
-        let id = match id_val.number_value(scope) {
-          Some(id) => id as u32,
-          None => {
-            return Err(JsErrorBox::type_error(
-              "item in transferredArrayBuffers not number",
-            ));
+  if let (Some(owner), Some(transferred_array_buffers)) =
+    (&owner, transferred_array_buffers)
+  {
+    for (i, id) in transferred_ids.into_iter().enumerate() {
+      match owner.store.take(id) {
+        // V8 ends the process for an ArrayBuffer over a shared backing store.
+        Some(backing_store) if backing_store.is_shared() => {
+          return Err(JsErrorBox::type_error(
+            "transferred array buffer is a SharedArrayBuffer",
+          ));
+        }
+        Some(backing_store) => {
+          let array_buffer =
+            v8::ArrayBuffer::with_backing_store(scope, &backing_store);
+          value_deserializer.transfer_array_buffer(id, array_buffer);
+          // The array is the caller's, and a write can run its code. One
+          // that threw or that a termination stopped leaves that pending,
+          // and an error of the op would replace it.
+          if transferred_array_buffers
+            .set_index(scope, i as u32, array_buffer.into())
+            .is_none()
+          {
+            return Ok(v8::undefined(scope).into());
           }
-        };
-        match shared_array_buffer_store.take(id) {
-          Some(backing_store) => {
-            let array_buffer =
-              v8::ArrayBuffer::with_backing_store(scope, &backing_store);
-            value_deserializer.transfer_array_buffer(id, array_buffer);
-            transferred_array_buffers.set(scope, i, array_buffer.into());
-          }
-          _ => {
-            return Err(JsErrorBox::type_error(
-              "transferred array buffer not present in shared_array_buffer_store",
-            ));
-          }
+        }
+        None => {
+          return Err(JsErrorBox::type_error(
+            "transferred array buffer not present in shared_array_buffer_store",
+          ));
         }
       }
     }
   }
 
+  v8::tc_scope!(let scope, scope);
+
   let value = value_deserializer.read_value(scope.get_current_context());
   match value {
     Some(deserialized) => Ok(deserialized),
+    // V8's own error, such as a view past the end of its transferred buffer.
+    None if scope.has_caught() || scope.has_terminated() => {
+      scope.rethrow();
+      Ok(v8::undefined(scope).into())
+    }
     None => Err(JsErrorBox::range_error("could not deserialize value")),
   }
 }
 
-// Specialized op for `structuredClone` API called with no `options` argument.
+/// Removes the transfer entries of a serialized message that will not be
+/// deserialized, such as one a send refused or dropped. An entry already
+/// taken is gone, so removing it again does nothing.
 #[op2]
+pub fn op_discard_transfers<'s, 'i>(
+  scope: &mut v8::PinScope<'s, 'i>,
+  #[serde] ids: Vec<u32>,
+) {
+  let state = JsRuntime::state_from(scope);
+  if let Some(store) = &state.shared_array_buffer_store {
+    for id in ids {
+      store.take(id);
+    }
+  }
+}
+
+/// The cloner a caller gave, refused unless it is a function.
+fn cloner_of<'s>(
+  cloner: Option<v8::Local<'s, v8::Value>>,
+) -> Result<Option<v8::Local<'s, v8::Function>>, JsErrorBox> {
+  cloner
+    .map(|cloner| {
+      v8::Local::<v8::Function>::try_from(cloner)
+        .map_err(|_| JsErrorBox::type_error("Invalid host object cloner"))
+    })
+    .transpose()
+}
+
+// Specialized op for `structuredClone` API called with no `options` argument.
+// Reentrant: the serialization runs the getters of the value.
+// `error_callback` throws the error of a value that cannot be cloned, so the
+// caller can tell it from an error a getter of the value threw.
+// `host_object_cloner` answers, for each cloneable host object, its index in
+// `clones`, the array the deserialization reads the clones from.
+#[op2(reentrant)]
 pub fn op_structured_clone<'s, 'i>(
   scope: &mut v8::PinScope<'s, 'i>,
   value: v8::Local<'s, v8::Value>,
+  error_callback: Option<v8::Local<'s, v8::Value>>,
+  host_object_cloner: Option<v8::Local<'s, v8::Value>>,
+  clones: Option<v8::Local<'s, v8::Value>>,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
+  let host_object_cloner = cloner_of(host_object_cloner)?;
+  let clones = clones
+    .map(|clones| {
+      v8::Local::<v8::Array>::try_from(clones)
+        .map_err(|_| JsErrorBox::type_error("clones not an array"))
+    })
+    .transpose()?;
+  let error_callback = match error_callback {
+    Some(cb) => Some(
+      v8::Local::<v8::Function>::try_from(cb)
+        .map_err(|_| JsErrorBox::type_error("Invalid error callback"))?,
+    ),
+    None => None,
+  };
   let key = v8_static_strings::HOST_OBJECT.v8_string(scope).unwrap();
   let symbol = v8::Symbol::for_key(scope, key);
   let host_object_brand = Some(v8::Global::new(scope, symbol));
 
+  // The deserialization below takes the shared buffers the serialization
+  // registers, and dropping this removes those a failure left.
+  let transfers = TransferEntries::new(scope);
   let serialize_deserialize = Box::new(SerializeDeserialize {
     host_objects: None,
-    error_callback: None,
+    host_object_cloner,
+    error_callback,
     for_storage: false,
     host_object_brand: host_object_brand.clone(),
+    transfers,
   });
   let value_serializer = v8::ValueSerializer::new(scope, serialize_deserialize);
   value_serializer.write_header();
@@ -799,10 +1257,12 @@ pub fn op_structured_clone<'s, 'i>(
   let vector = value_serializer.release();
 
   let serialize_deserialize = Box::new(SerializeDeserialize {
-    host_objects: None,
+    host_objects: clones,
+    host_object_cloner: None,
     error_callback: None,
     for_storage: false,
     host_object_brand: host_object_brand.clone(),
+    transfers: None,
   });
   let value_deserializer =
     v8::ValueDeserializer::new(scope, serialize_deserialize, &vector);

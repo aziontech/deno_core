@@ -8,15 +8,17 @@
     Error,
     ErrorCaptureStackTrace,
     FunctionPrototypeBind,
+    FunctionPrototypeCall,
     ObjectAssign,
     ObjectFreeze,
     ObjectFromEntries,
     ObjectKeys,
     ObjectHasOwn,
+    ObjectSetPrototypeOf,
     setQueueMicrotask,
     SafeMap,
+    SafeSet,
     SafeWeakMap,
-    Set,
     StringPrototypeSlice,
     Symbol,
     SymbolFor,
@@ -43,12 +45,14 @@
     op_current_user_call_site,
     op_decode,
     op_deserialize,
+    op_discard_transfers,
     op_destructure_error,
     op_dispatch_exception,
     op_encode,
     op_encode_binary_string,
     op_eval_context,
     op_structured_clone,
+    op_mark_cloneable_host_object,
     op_event_loop_has_more_work,
     op_get_extras_binding_object,
     op_get_promise_details,
@@ -144,7 +148,15 @@
   let unhandledPromiseRejectionHandler = () => false;
   let timerDepth = 0;
   let timersRunning = false;
-  const cancelledTimers = new Set();
+  // A `SafeSet`, and the callbacks called through `FunctionPrototypeCall`: code can replace
+  // `Set.prototype` and `Function.prototype.call`, and the native timer is already removed when
+  // its callback is skipped here, so a platform timer would be lost.
+  const cancelledTimers = new SafeSet();
+  // Exceptions of timer callbacks not reported yet, from `first` to `next`.
+  // Reporting one ends the tick, so it waits until every callback of the batch
+  // ran, and they are reported in order, one per tick. No array: its elements
+  // would run accessors the code put on `Array.prototype`.
+  const timerExceptions = { __proto__: null, first: 0, next: 0 };
 
   const macrotaskCallbacks = [];
   const nextTickCallbacks = [];
@@ -211,9 +223,9 @@
         }
         try {
           const f = timers[i + 2];
-          f.call(window);
+          FunctionPrototypeCall(f, window);
         } catch (e) {
-          reportExceptionCallback(e);
+          timerExceptions[timerExceptions.next++] = e;
         }
         op_run_microtasks();
       }
@@ -224,6 +236,7 @@
 
     // If we have any rejections for this tick, attempt to process them
     const rejections = arguments[arguments.length - 3];
+    let dispatched = false;
     if (rejections) {
       for (let i = 0; i < rejections.length; i += 2) {
         const handled = unhandledPromiseRejectionHandler(
@@ -233,8 +246,16 @@
         if (!handled) {
           const err = rejections[i + 1];
           op_dispatch_exception(err, true);
+          dispatched = true;
         }
       }
+    }
+
+    // A second dispatch in one tick would replace the first.
+    if (!dispatched && timerExceptions.first < timerExceptions.next) {
+      const e = timerExceptions[timerExceptions.first];
+      delete timerExceptions[timerExceptions.first++];
+      reportExceptionCallback(e);
     }
   }
 
@@ -720,11 +741,14 @@
     encode: (text) => op_encode(text),
     encodeBinaryString: (buffer) => op_encode_binary_string(buffer),
     decode: (buffer) => op_decode(buffer),
-    structuredClone: (value) => op_structured_clone(value),
+    structuredClone: (value, errorCallback, hostObjectCloner, clones) =>
+      op_structured_clone(value, errorCallback, hostObjectCloner, clones),
+    markCloneableHostObject: (object) => op_mark_cloneable_host_object(object),
     serialize: (
       value,
       options,
       errorCallback,
+      beforeTransfer,
     ) => {
       return op_serialize(
         value,
@@ -732,6 +756,9 @@
         options?.transferredArrayBuffers,
         options?.forStorage ?? false,
         errorCallback,
+        beforeTransfer,
+        options?.sharedArrayBuffers,
+        options?.hostObjectCloner,
       );
     },
     deserialize: (buffer, options) => {
@@ -740,8 +767,10 @@
         options?.hostObjects,
         options?.transferredArrayBuffers,
         options?.forStorage ?? false,
+        options?.sharedArrayBuffers,
       );
     },
+    discardTransfers: (ids) => op_discard_transfers(ids),
     getPromiseDetails: (promise) => op_get_promise_details(promise),
     getProxyDetails: (proxy) => op_get_proxy_details(proxy),
     isAnyArrayBuffer: (value) => op_is_any_array_buffer(value),
@@ -826,7 +855,15 @@
     AsyncVariable,
   });
 
-  const internals = {};
+  // [Azion] These objects hold core and the op table, and the embedder's code runs
+  // untrusted code that may put accessors on Object.prototype. With Object.prototype on
+  // their chain, a read or an assignment of a name one of them does not own runs such an
+  // accessor with that object as its receiver. A null prototype resolves a missing name
+  // to undefined, and an assignment creates an own property, without consulting it.
+  const internals = { __proto__: null };
+  ObjectSetPrototypeOf(ops, null);
+  ObjectSetPrototypeOf(core, null);
+  ObjectSetPrototypeOf(globalThis.Deno, null);
   ObjectAssign(globalThis.__bootstrap, { core, internals });
   ObjectAssign(globalThis.Deno, { core });
   ObjectFreeze(globalThis.__bootstrap.core);

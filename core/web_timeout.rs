@@ -380,6 +380,15 @@ impl<T: Clone> WebTimers<T> {
           if unrefd {
             self.unrefd_count.set(self.unrefd_count.get() - 1);
           }
+          // The key of a cancelled timer stays in `timers` until a poll compacts it, and no
+          // poll runs before some timer is due. Compacting here once the cancelled keys
+          // outnumber the live timers bounds the set by the live timers, at a constant
+          // average cost per cancellation.
+          let mut timers = self.timers.borrow_mut();
+          let tombstones = timers.len().saturating_sub(data_map.len());
+          if tombstones > COMPACTION_MINIMUM.max(data_map.len()) {
+            timers.retain(|k| data_map.contains_key(&k.1));
+          }
         }
         Some(data)
       }

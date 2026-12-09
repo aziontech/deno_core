@@ -16,6 +16,8 @@ use crate::io::BufMutView;
 use crate::io::BufView;
 use crate::io::ResourceId;
 use crate::modules::ModuleMap;
+use crate::modules::RequestedModuleType;
+use crate::modules::ResolutionKind;
 use crate::op2;
 use crate::ops_builtin_types;
 use crate::ops_builtin_v8;
@@ -26,6 +28,7 @@ use deno_error::JsErrorBox;
 use futures::StreamExt;
 use serde_v8::ByteString;
 use std::cell::RefCell;
+use std::future::Future;
 use std::io::Write;
 use std::io::stderr;
 use std::io::stdout;
@@ -116,6 +119,8 @@ builtin_ops! {
   ops_builtin_v8::op_serialize,
   ops_builtin_v8::op_deserialize,
   ops_builtin_v8::op_structured_clone,
+  ops_builtin_v8::op_mark_cloneable_host_object,
+  ops_builtin_v8::op_discard_transfers,
   ops_builtin_v8::op_set_promise_hooks,
   ops_builtin_v8::op_get_promise_details,
   ops_builtin_v8::op_get_proxy_details,
@@ -307,44 +312,101 @@ async fn op_read(
 ) -> Result<u32, JsErrorBox> {
   let resource = get_resource(state, rid, promise_id)?;
 
-  let view = BufMutView::from(buf);
+  let view = read_view(buf)?;
   resource.read_byob(view).await.map(|(n, _)| n as u32)
 }
 
+/// The view a read op fills after the call returned to JS. A resource can size its copy before
+/// an await and make it after (the default `read_byob` does), and JS can shrink a resizable
+/// store in between: the copy then indexes past the view's length, which panics and ends the
+/// process. A shared store only grows.
+fn read_view(buf: JsBuffer) -> Result<BufMutView, JsErrorBox> {
+  let (store, range) = buf.into_parts().into_parts();
+  if store.is_resizable_by_user_javascript() && !store.is_shared() {
+    return Err(JsErrorBox::type_error(
+      "a read must not be a view of a resizable ArrayBuffer",
+    ));
+  }
+  // SAFETY: `range` is the range of the slice the store came with.
+  let slice = unsafe { serde_v8::V8Slice::from_parts(store, range) };
+  Ok(BufMutView::from(JsBuffer::from_parts(slice)))
+}
+
 #[op2(async, promise_id)]
-#[buffer]
-async fn op_read_all(
+#[to_v8]
+fn op_read_all(
+  isolate: &mut v8::Isolate,
   state: Rc<RefCell<OpState>>,
   #[smi] promise_id: i32,
   #[smi] rid: ResourceId,
-) -> Result<BytesMut, JsErrorBox> {
-  let resource = get_resource(state, rid, promise_id)?;
+) -> impl Future<Output = Result<serde_v8::CountedBuf, JsErrorBox>> + use<> {
+  // The body counts against the embedder's limit before each part of it is
+  // allocated, and its count moves with it into the `ArrayBuffer` JS gets. It
+  // never reserves the length the peer declares, which may be any number with
+  // nothing after it. Past the limit the read fails with the `TypeError`s of
+  // workerd, which the code can catch: the peer chose the size, so the
+  // embedder's limit is not applied to the isolate.
+  let mut body = serde_v8::CountedBuf::refusing_at_limit(isolate);
+  async move {
+    let exceeded =
+      |_| JsErrorBox::type_error("Memory limit exceeded before EOF.");
+    let resource = get_resource(state, rid, promise_id)?;
 
-  let (min, maybe_max) = resource.size_hint();
-  let mut buffer_strategy =
-    AdaptiveBufferStrategy::new_from_hint_u64(min, maybe_max);
-  let mut buf = BufMutView::new(buffer_strategy.buffer_size());
+    let (min, maybe_max) = resource.size_hint();
+    if maybe_max == Some(min)
+      && !usize::try_from(min).is_ok_and(|declared| body.fits(declared))
+    {
+      return Err(JsErrorBox::type_error(
+        "Memory limit would be exceeded before EOF.",
+      ));
+    }
+    let mut buffer_strategy =
+      AdaptiveBufferStrategy::new_from_hint_u64(min, maybe_max);
+    let mut nread: usize = 0;
+    loop {
+      let room = buffer_strategy.buffer_size();
+      let len = nread
+        .checked_add(room)
+        .ok_or(serde_v8::Error::ArrayBufferAllocationFailed)
+        .map_err(exceeded)?;
+      body.zero_fill_to(len).map_err(exceeded)?;
 
-  loop {
-    #[allow(deprecated)]
-    buf.maybe_grow(buffer_strategy.buffer_size()).unwrap();
-
-    let (n, new_buf) = resource.clone().read_byob(buf).await?;
-    buf = new_buf;
-    buf.advance_cursor(n);
-    if n == 0 {
-      break;
+      // Both conversions keep the allocation, without a copy.
+      let bytes = BytesMut::from(bytes::Bytes::from(body.take_bytes()));
+      let mut view = BufMutView::from(bytes);
+      view.advance_cursor(nread);
+      let (n, mut view) = resource.clone().read_byob(view).await?;
+      view.reset_cursor();
+      let bytes = view
+        .maybe_unwrap_bytes()
+        .map(Vec::from)
+        .map_err(|_| JsErrorBox::generic("the resource replaced the buffer"))?;
+      body.put_back(bytes).map_err(exceeded)?;
+      if n == 0 {
+        break;
+      }
+      nread += n;
+      buffer_strategy.notify_read(n);
     }
 
-    buffer_strategy.notify_read(n);
+    body.truncate_and_shrink(nread);
+    Ok(body)
   }
+}
 
-  let nread = buf.reset_cursor();
-  // If the buffer is larger than the amount of data read, shrink it to the
-  // amount of data read.
-  buf.truncate(nread);
-
-  Ok(buf.maybe_unwrap_bytes().unwrap())
+/// The view a write op holds after the call returned to JS. A resource writes it in parts
+/// across awaits, and JS can shrink a resizable store in between: the view's length then falls
+/// under the write's cursor, which panics and ends the process. A shared store only grows.
+fn write_view(buf: JsBuffer) -> Result<BufView, JsErrorBox> {
+  let (store, range) = buf.into_parts().into_parts();
+  if store.is_resizable_by_user_javascript() && !store.is_shared() {
+    return Err(JsErrorBox::type_error(
+      "a write must not be a view of a resizable ArrayBuffer",
+    ));
+  }
+  // SAFETY: `range` is the range of the slice the store came with.
+  let slice = unsafe { serde_v8::V8Slice::from_parts(store, range) };
+  Ok(BufView::from(JsBuffer::from_parts(slice)))
 }
 
 #[op2(async, promise_id)]
@@ -356,7 +418,7 @@ async fn op_write(
 ) -> Result<u32, JsErrorBox> {
   let resource = get_resource(state, rid, promise_id)?;
 
-  let view = BufView::from(buf);
+  let view = write_view(buf)?;
   let resp = resource.write(view).await?;
   Ok(resp.nwritten() as u32)
 }
@@ -401,7 +463,7 @@ async fn op_write_all(
     .resource_table
     .get_any(rid)
     .map_err(JsErrorBox::from_err)?;
-  let view = BufView::from(buf);
+  let view = write_view(buf)?;
   resource.write_all(view).await?;
   Ok(())
 }
@@ -474,6 +536,30 @@ async fn do_load_job<'s, 'i>(
   code: Option<String>,
 ) -> Result<ModuleId, CoreError> {
   if let Some(code) = code {
+    // The caller chooses both the name and the source (`Module._extensions`,
+    // `Module.prototype._compile`). Registering replaces the entry the name
+    // has, so the name must be one the loader allows as a root, resolve to
+    // itself and belong to no module yet.
+    let root = module_map_rc.resolve(specifier, ".", ResolutionKind::Import)?;
+    if root.as_str() != specifier {
+      return Err(
+        JsErrorBox::generic(format!(
+          "Cannot load \"{specifier}\" from a source: it resolves to \"{root}\""
+        ))
+        .into(),
+      );
+    }
+    if module_map_rc
+      .get_id(specifier, RequestedModuleType::None)
+      .is_some()
+    {
+      return Err(
+        JsErrorBox::generic(format!(
+          "Cannot load \"{specifier}\" from a source: a module with that name is already loaded"
+        ))
+        .into(),
+      );
+    }
     module_map_rc
       .new_es_module(scope, false, specifier.to_owned(), code, false, None)
       .map_err(|e| e.into_error(scope, false, false))?;

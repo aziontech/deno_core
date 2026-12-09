@@ -1322,11 +1322,7 @@ pub(crate) fn throw_exception(
     #maybe_scope
     #maybe_args
     #maybe_opctx
-    let exception = deno_core::error::to_v8_error(
-      &mut #scope,
-      &err,
-    );
-    #scope.throw_exception(exception);
+    deno_core::error::throw_v8_error(&mut #scope, &err);
     return 1;
   })
 }

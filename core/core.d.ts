@@ -270,11 +270,34 @@ export namespace core {
     value: any,
     options?: any,
     errorCallback?: any,
+    /** Runs once the value is serialized, before the buffers of the
+     * transfer list are detached. An error it throws refuses the clone. */
+    beforeTransfer?: () => void,
   ): Uint8Array;
 
   function deserialize(buffer: Uint8Array, options?: any): any;
 
-  function structuredClone<T>(value: T): T;
+  /** Removes the transfer entries of a serialized message that will not be
+   * deserialized: the ids of its transferred buffers and of the shared
+   * buffers its value holds. */
+  function discardTransfers(ids: number[]): void;
+
+  /** Clones `value`. `errorCallback` is called with the message of a value
+   * that cannot be cloned and throws the error for it. An error a getter of
+   * the value throws is not passed to it. */
+  function structuredClone<T>(
+    value: T,
+    errorCallback?: (message: string) => never,
+    /** Called with each object `markCloneableHostObject` marked; pushes its
+     * clone to `clones` and answers the clone's index there. */
+    hostObjectCloner?: (object: object) => number,
+    clones?: object[],
+  ): T;
+
+  /** Marks `object` so that `structuredClone` and `serialize` clone it
+   * through their `hostObjectCloner` instead of refusing it. The mark is a
+   * private key that code cannot read or set. */
+  function markCloneableHostObject(object: object): void;
 
   /**
    * Adds a callback for the given Promise event. If this function is called

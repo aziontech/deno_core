@@ -362,11 +362,7 @@ pub(crate) fn generate_fast_result_early_exit(
       Err(err) => {
         let scope = ::std::pin::pin!(#create_scope);
         let mut scope = scope.init();
-        let exception = deno_core::error::to_v8_error(
-          &mut scope,
-          &err,
-        );
-        scope.throw_exception(exception);
+        deno_core::error::throw_v8_error(&mut scope, &err);
         // SAFETY: All fast return types have zero as a valid value
         return unsafe { std::mem::zeroed() };
       }

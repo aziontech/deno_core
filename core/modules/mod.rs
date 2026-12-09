@@ -723,6 +723,9 @@ pub enum ModuleConcreteError {
   UnsupportedKind(String),
   #[error("Source code for Bytes module must be provided as bytes")]
   BytesNotBytes,
+  #[class(range)]
+  #[error("Invalid string length")]
+  SourceTooLong,
 }
 
 #[derive(Debug)]

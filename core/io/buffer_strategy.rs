@@ -5,6 +5,16 @@ const STANDARD_BUFFER_SIZE: usize = 64 * 1024;
 /// Our buffer size if the resource is tiny or likely empty.
 const TINY_BUFFER_SIZE: usize = 1024;
 const MAX_GROW_LEN: usize = 16 * 1024 * 1024;
+/// The most room a size hint gets before any byte arrives, as workerd reads a
+/// body whole in parts of at most 512 KiB. The hint comes from the peer, which
+/// may declare a length and send nothing.
+const MAX_FIRST_ROOM: usize = 512 * 1024;
+
+/// The power of two at or above `n`, or `usize::MAX` past the largest one. A
+/// size hint comes from the peer, so it can be any number.
+fn saturating_next_power_of_two(n: usize) -> usize {
+  n.checked_next_power_of_two().unwrap_or(usize::MAX)
+}
 
 /// Our size classes.
 enum SizeClass {
@@ -52,20 +62,22 @@ impl SizeClass {
     let size = match self {
       SizeClass::Unknown => STANDARD_BUFFER_SIZE,
       SizeClass::LikelyEmpty => 0,
-      SizeClass::LikelyKnown(n) => usize::next_power_of_two(*n),
+      // The whole resource and the room to see its end in one buffer, up to
+      // `MAX_FIRST_ROOM`.
+      SizeClass::LikelyKnown(n) => n.saturating_add(TINY_BUFFER_SIZE),
       SizeClass::BoundedMin(n) => {
-        std::cmp::max(STANDARD_BUFFER_SIZE, usize::next_power_of_two(*n))
+        std::cmp::max(STANDARD_BUFFER_SIZE, saturating_next_power_of_two(*n))
       }
       SizeClass::BoundedMax(n) => {
-        std::cmp::min(STANDARD_BUFFER_SIZE, usize::next_power_of_two(*n))
+        std::cmp::min(STANDARD_BUFFER_SIZE, saturating_next_power_of_two(*n))
       }
       SizeClass::Between(min, _max) => {
-        std::cmp::max(STANDARD_BUFFER_SIZE, usize::next_power_of_two(*min))
+        std::cmp::max(STANDARD_BUFFER_SIZE, saturating_next_power_of_two(*min))
       }
     };
 
     // Ensure we allocate at least TINY_BUFFER_SIZE
-    std::cmp::max(size, TINY_BUFFER_SIZE)
+    std::cmp::max(size, TINY_BUFFER_SIZE).min(MAX_FIRST_ROOM)
   }
 
   /// The amount of data we expect to read from this stream (or `usize::MAX` if we just don't know).
@@ -121,8 +133,13 @@ impl AdaptiveBufferStrategy {
     }
   }
 
+  /// The room to give the next read: no more than the bytes still expected,
+  /// and enough to see the end of the resource.
   pub fn buffer_size(&self) -> usize {
-    self.grow_len
+    std::cmp::min(
+      self.grow_len,
+      self.expected_remaining.saturating_add(TINY_BUFFER_SIZE),
+    )
   }
 
   pub fn notify_read(&mut self, nread: usize) {
@@ -132,6 +149,14 @@ impl AdaptiveBufferStrategy {
     //
     // Note that we don't continue growing the buffer if we think we are close to the
     // end (expected_remaining is zero), or we've hit the MAX_GROW_LENGTH.
+    //
+    // A read past the expected end means the hint was wrong, so the rest of
+    // the resource is read as one without a hint.
+    if self.expected_remaining == 0 {
+      self.expected_remaining = usize::MAX;
+      self.grow_len = STANDARD_BUFFER_SIZE;
+      return;
+    }
     self.expected_remaining = self.expected_remaining.saturating_sub(nread);
     if nread >= self.grow_len
       && self.grow_len < MAX_GROW_LEN
@@ -243,11 +268,49 @@ mod tests {
           max_read_size: 8 * 1024,
           total_size: 16 * 1024,
         },
-        vec![8192, 8192],
+        vec![8192, 3072, 1024, 4096],
+      ),
+      // The room is no more than the bytes still expected, and enough to see
+      // the end, so the expected size is not allocated twice.
+      (
+        SizeClass::LikelyKnown(10 * 1024),
+        MaxReader {
+          max_read_size: usize::MAX,
+          total_size: 12 * 1024,
+        },
+        vec![11264, 1024],
+      ),
+      // A large known length is read in parts, from `MAX_FIRST_ROOM`.
+      (
+        SizeClass::LikelyKnown(2 * 1024 * 1024),
+        MaxReader {
+          max_read_size: usize::MAX,
+          total_size: 2 * 1024 * 1024,
+        },
+        vec![524288, 1048576, 524288],
       ),
     ] {
       let strategy = AdaptiveBufferStrategy::new_from_size_class(class);
       assert_eq!(drain_reader(strategy, reader), expected);
+    }
+  }
+
+  // A size hint comes from the peer, which may send nothing after it: the
+  // largest ones give no more room than `MAX_FIRST_ROOM`, without an overflow.
+  #[test]
+  fn resource_hint_past_the_largest_power_of_two() {
+    for (class, expected) in [
+      (SizeClass::LikelyKnown(usize::MAX), MAX_FIRST_ROOM),
+      (SizeClass::LikelyKnown(64 << 30), MAX_FIRST_ROOM),
+      (SizeClass::BoundedMin(usize::MAX), MAX_FIRST_ROOM),
+      (
+        SizeClass::Between(usize::MAX - 1, usize::MAX),
+        MAX_FIRST_ROOM,
+      ),
+      (SizeClass::BoundedMax(usize::MAX), STANDARD_BUFFER_SIZE),
+    ] {
+      let strategy = AdaptiveBufferStrategy::new_from_size_class(class);
+      assert_eq!(strategy.buffer_size(), expected);
     }
   }
 }

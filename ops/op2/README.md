@@ -1287,54 +1287,6 @@ f64
 <td>
 
 ```text
-#[arraybuffer] Vec<u8>
-```
-
-</td><td>
-
-</td><td>
-
-</td><td>
-
-</td><td>
-
-</td></tr>
-<tr>
-<td>
-
-```text
-#[arraybuffer] Box<[u8]>
-```
-
-</td><td>
-
-</td><td>
-
-</td><td>
-
-</td><td>
-
-</td></tr>
-<tr>
-<td>
-
-```text
-#[arraybuffer] bytes::BytesMut
-```
-
-</td><td>
-
-</td><td>
-
-</td><td>
-
-</td><td>
-
-</td></tr>
-<tr>
-<td>
-
-```text
 #[buffer] V8Slice<u8>
 ```
 

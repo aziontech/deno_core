@@ -23,11 +23,12 @@ fn v8_init(
     v8::icu::set_common_data_74(deno_core_icudata::ICU_DATA).unwrap();
   }
 
+  // No `--harmony-temporal`: `Temporal.Now` reads a live millisecond clock in every context,
+  // `node:vm` ones included, where Cells keeps clocks to whole seconds.
   let base_flags = concat!(
     " --wasm-test-streaming",
     " --no-validate-asm",
     " --turbo_fast_api_calls",
-    " --harmony-temporal",
     " --js-float16array",
     " --js-explicit-resource-management",
   );
